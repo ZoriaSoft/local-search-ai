@@ -30,7 +30,7 @@ use crate::model::{ExtractedDocument, FileKind};
 
 /// How long `SearchIndex::writer` waits out a transiently held writer lock.
 const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-use crate::query::{ExtraTerm, QueryConstraints};
+use crate::query::{ExtraTerm, FieldFilter, FieldName, QueryConstraints};
 use crate::turkish::{ascii_fold, token_spans, tokenize, turkish_lower};
 
 /// Bump whenever the schema or tokenization changes. An index written by
@@ -39,7 +39,9 @@ use crate::turkish::{ascii_fold, token_spans, tokenize, turkish_lower};
 /// 1: `path` became a fast field (exact distinct-file counts).
 /// 2: `stem` field (Snowball Turkish stems, ASCII-folded).
 /// 3: combining marks stay with their base before NFC normalization.
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: field search (`name`, `folder`, `author`, `title`, `sender`,
+///    `recipient`) and the dates written on each page (`dates`).
+pub const SCHEMA_VERSION: u32 = 4;
 const VERSION_FILE: &str = "arsiv-schema-version";
 const PATH_FIELD: &str = "path";
 
@@ -131,6 +133,13 @@ fn english_variants(folded: &str) -> Vec<String> {
 
 /// Folded term form used by index and query: apostrophes dropped so
 /// `Ankara'da` and `ankarada` meet in the same term.
+/// Field-search text: folded words, no positions (only "starts with" is asked).
+fn field_options() -> TextOptions {
+    TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default().set_tokenizer(TURKISH_FOLDED).set_index_option(IndexRecordOption::WithFreqs),
+    )
+}
+
 pub(crate) fn folded_term(term: &str) -> String {
     ascii_fold(term).replace(['\'', '’'], "")
 }
@@ -430,6 +439,14 @@ struct Fields {
     text: Field,
     folded: Field,
     stem: Field,
+    name: Field,
+    folder: Field,
+    author: Field,
+    title: Field,
+    sender: Field,
+    recipient: Field,
+    /// `YYYYMMDD` of every date written on the page.
+    dates: Field,
 }
 
 pub struct SearchIndex {
@@ -553,6 +570,13 @@ impl SearchIndex {
             text: builder.add_text_field("text", text_options(TURKISH)),
             folded: builder.add_text_field("folded", text_options(TURKISH_FOLDED)),
             stem: builder.add_text_field("stem", text_options(TURKISH_STEM)),
+            name: builder.add_text_field("name", field_options()),
+            folder: builder.add_text_field("folder", field_options()),
+            author: builder.add_text_field("author", field_options()),
+            title: builder.add_text_field("title", field_options()),
+            sender: builder.add_text_field("sender", field_options()),
+            recipient: builder.add_text_field("recipient", field_options()),
+            dates: builder.add_i64_field("dates", NumericOptions::default().set_indexed()),
         };
         let schema = builder.build();
         let directory = tantivy::directory::MmapDirectory::open(dir)?;
@@ -604,9 +628,10 @@ impl SearchIndex {
 
     pub fn add(&self, writer: &IndexWriter, path: &str, modified: i64, document: &ExtractedDocument) -> Result<()> {
         self.delete_path(writer, path);
+        let fields = crate::fields::doc_fields(path, document);
         // Failed pages carry no text; the catalog keeps them for the UI.
         for page in document.pages.iter().filter(|p| !p.is_failed()) {
-            writer.add_document(doc!(
+            let mut doc = doc!(
                 self.fields.path => path,
                 self.fields.page => page.index as u64,
                 self.fields.kind => document.kind.as_str(),
@@ -614,7 +639,23 @@ impl SearchIndex {
                 self.fields.text => page.text.as_str(),
                 self.fields.folded => page.text.as_str(),
                 self.fields.stem => page.text.as_str(),
-            ))?;
+                self.fields.name => fields.name.as_str(),
+                self.fields.folder => fields.folder.as_str(),
+            );
+            for (field, values) in [
+                (self.fields.author, &fields.author),
+                (self.fields.title, &fields.title),
+                (self.fields.sender, &fields.sender),
+                (self.fields.recipient, &fields.recipient),
+            ] {
+                for value in values {
+                    doc.add_text(field, value);
+                }
+            }
+            for date in crate::dates::find_dates(&page.text) {
+                doc.add_i64(self.fields.dates, date);
+            }
+            writer.add_document(doc)?;
         }
         Ok(())
     }
@@ -914,13 +955,90 @@ impl SearchIndex {
                 None => found,
             });
         }
+        for filter in &constraints.fields {
+            let found = match self.field_query(filter) {
+                Some(query) => searcher.search(&query, &DistinctPaths)?,
+                None => HashSet::new(),
+            };
+            allowed = Some(match allowed.take() {
+                Some(current) => current.intersection(&found).cloned().collect(),
+                None => found,
+            });
+        }
         let mut ruled_out = HashSet::new();
         for part in &constraints.excluded {
             if let Some(query) = self.part_query(part) {
                 ruled_out.extend(searcher.search(&query, &DistinctPaths)?);
             }
         }
+        for filter in &constraints.excluded_fields {
+            if let Some(query) = self.field_query(filter) {
+                ruled_out.extend(searcher.search(&query, &DistinctPaths)?);
+            }
+        }
         Ok((allowed, ruled_out))
+    }
+
+    /// One `ad:` / `tür:` / `tarih:` … filter as a page query. A text field
+    /// matches when every word of the value starts a word of the field
+    /// (`ad:sözleş` finds `Kira_Sözleşmesi.pdf`); words are folded like the
+    /// text, so `klasör:muhasebe` also finds `MUHASEBE`.
+    fn field_query(&self, filter: &FieldFilter) -> Option<Box<dyn Query>> {
+        match filter {
+            FieldFilter::Text(name, value) => {
+                let field = match name {
+                    FieldName::Name => self.fields.name,
+                    FieldName::Folder => self.fields.folder,
+                    FieldName::Author => self.fields.author,
+                    FieldName::Title => self.fields.title,
+                    FieldName::Sender => self.fields.sender,
+                    FieldName::Recipient => self.fields.recipient,
+                };
+                let terms = Self::part_terms(value);
+                if terms.is_empty() {
+                    return None;
+                }
+                let words = terms
+                    .iter()
+                    .map(|term| {
+                        let mut forms: Vec<(Occur, Box<dyn Query>)> = vec![(
+                            Occur::Should,
+                            Box::new(TermQuery::new(Term::from_field_text(field, term), IndexRecordOption::Basic)),
+                        )];
+                        if term.chars().count() >= 2 {
+                            if let Ok(prefix) = RegexQuery::from_pattern(&format!("{}.*", regex_syntax_escape(term)), field) {
+                                forms.push((Occur::Should, Box::new(prefix)));
+                            }
+                        }
+                        (Occur::Must, Box::new(BooleanQuery::new(forms)) as Box<dyn Query>)
+                    })
+                    .collect();
+                Some(Box::new(BooleanQuery::new(words)))
+            }
+            FieldFilter::Kinds(kinds) => Some(Box::new(BooleanQuery::new(
+                kinds
+                    .iter()
+                    .map(|kind| {
+                        (
+                            Occur::Should,
+                            Box::new(TermQuery::new(Term::from_field_text(self.fields.kind, kind.as_str()), IndexRecordOption::Basic))
+                                as Box<dyn Query>,
+                        )
+                    })
+                    .collect(),
+            ))),
+            FieldFilter::TextDate(first, last) => Some(Box::new(tantivy::query::RangeQuery::new(
+                std::ops::Bound::Included(Term::from_field_i64(self.fields.dates, *first)),
+                std::ops::Bound::Included(Term::from_field_i64(self.fields.dates, *last)),
+            ))),
+            FieldFilter::Modified(first, last) => {
+                let (from, to) = crate::dates::local_seconds((*first, *last));
+                Some(Box::new(tantivy::query::RangeQuery::new(
+                    std::ops::Bound::Included(Term::from_field_i64(self.fields.modified, from)),
+                    std::ops::Bound::Included(Term::from_field_i64(self.fields.modified, to)),
+                )))
+            }
+        }
     }
 
     /// Exact distinct-file count with the same query semantics as search.
@@ -1328,6 +1446,30 @@ pub fn lead_snippet(text: &str, width: usize) -> Vec<(String, Vec<(usize, usize)
     vec![(text[..end].split_whitespace().collect::<Vec<_>>().join(" "), Vec::new())]
 }
 
+/// An excerpt around the first written date that falls in one of `ranges`
+/// (`YYYYMMDD` bounds, see `crate::dates`), with every such date marked.
+/// `None` when the scanned text holds no date in the ranges.
+pub fn date_snippet(text: &str, ranges: &[(i64, i64)], width: usize) -> Option<(String, Vec<(usize, usize)>)> {
+    let wanted = |value: i64| ranges.iter().any(|&(first, last)| (first..=last).contains(&value));
+    let scan_end = floor_char(text, text.len().min(SNIPPET_SCAN_BYTES));
+    let scanned = &text[..scan_end];
+    let (_, start, _) = crate::dates::find_date_spans(scanned).into_iter().find(|&(value, _, _)| wanted(value))?;
+    let window_start = floor_char(text, start.saturating_sub(width / 3));
+    let window_start = text[window_start..start]
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(window_start, |(i, ch)| window_start + i + ch.len_utf8())
+        .min(start);
+    let window_end = ceil_char(text, start.saturating_add(width).min(text.len()));
+    let compact: String = text[window_start..window_end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let highlights = crate::dates::find_date_spans(&compact)
+        .into_iter()
+        .filter(|&(value, _, _)| wanted(value))
+        .map(|(_, a, b)| utf16_range(&compact, a, b))
+        .collect();
+    Some((compact, highlights))
+}
+
 /// Which single-term matchers (one per query term, as `Matcher::new(&[t])`)
 /// occur in `text`. Scan a complete-unit prefix once, then locate only the
 /// still-missing terms in the tail with each matcher's safe anchors.
@@ -1475,6 +1617,24 @@ pub fn page_stats(document: &ExtractedDocument, floor: f32) -> PageStats {
 }
 
 #[cfg(test)]
+mod date_snippet_tests {
+    use super::*;
+
+    #[test]
+    fn date_snippets_mark_the_dates_in_range() {
+        let text = "Sayın ilgili,\n\n01.01.2020 tarihli dilekçeniz ve   12 Mart 2024 günlü ödeme ile 15.03.2024 kaydı incelendi.";
+        let (snippet, highlights) = date_snippet(text, &[(20240301, 20240331)], 220).unwrap();
+        let marked: Vec<String> = highlights
+            .iter()
+            .map(|&(a, b)| String::from_utf16(&snippet.encode_utf16().collect::<Vec<_>>()[a..b]).unwrap())
+            .collect();
+        assert_eq!(marked, ["12 Mart 2024", "15.03.2024"]);
+        assert!(!snippet.contains('\n'));
+        assert!(date_snippet(text, &[(20250101, 20251231)], 220).is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{PageText, TextSource};
@@ -1522,7 +1682,39 @@ mod tests {
             kind: FileKind::Pdf,
             pages: vec![PageText::new(0, text.into(), TextSource::TextLayer, None)],
             ocr_language: None,
+            meta: Default::default(),
         }
+    }
+
+    #[test]
+    fn field_filters_find_files_by_name_folder_subject_kind_and_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open(dir.path()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let kira = r"D:\Arşiv\Muhasebe\Kira_Sözleşmesi.pdf";
+        let not = r"D:\Arşiv\Yedek\not.pdf";
+        index.add(&writer, kira, 1_700_000_000, &document("KONU : Kira artışı\n12.03.2024 tarihli yazı")).unwrap();
+        index.add(&writer, not, 1_600_000_000, &document("5 Ocak 2023 tutanağı")).unwrap();
+        writer.commit().unwrap();
+        index.reload().unwrap();
+        let paths = |query: &str| -> Vec<String> {
+            let parsed = crate::query::parse(query);
+            let (allowed, ruled_out) = index.constraint_paths(&parsed.constraints).unwrap();
+            let mut paths: Vec<String> = allowed.unwrap_or_default().into_iter().filter(|p| !ruled_out.contains(p)).collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(paths("ad:sözleş"), [kira]);
+        assert_eq!(paths("ad:SOZLESMESI tür:pdf"), [kira]);
+        assert_eq!(paths("klasör:muhasebe"), [kira]);
+        assert_eq!(paths("klasör:arşiv"), [kira, not]);
+        assert_eq!(paths("konu:\"kira artışı\""), [kira]);
+        assert_eq!(paths("tarih:03.2024"), [kira]);
+        assert_eq!(paths("tarih:05.01.2023"), [not]);
+        assert_eq!(paths("tarih:2022..2024 -klasör:yedek"), [kira]);
+        assert!(paths("ad:fatura").is_empty());
+        assert!(paths("tür:word").is_empty());
+        assert!(paths("tarih:2025").is_empty());
     }
 
     #[test]
@@ -1876,6 +2068,7 @@ mod tests {
                 .map(|(i, t)| PageText::new(i, t.to_string(), TextSource::TextLayer, None))
                 .collect(),
             ocr_language: None,
+            meta: Default::default(),
         }
     }
 

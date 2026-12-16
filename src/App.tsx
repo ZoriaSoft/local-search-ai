@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getBackend, toApiError } from "./api/client";
-import type { ApiError, AppInfo, FailureInfo, FileKind, FolderInfo, IndexProgress, SearchHit, UpdateInfo } from "./api/types";
+import type { ApiError, AppInfo, ExportFormat, FailureInfo, FileKind, FolderInfo, IndexProgress, SearchHit, SearchSort, UpdateInfo } from "./api/types";
 import { AddFolderDialog } from "./components/AddFolderDialog";
 import { CloseIcon } from "./components/Icons";
 import { AboutView } from "./components/AboutView";
@@ -16,6 +16,7 @@ import { Welcome } from "./components/Welcome";
 import { defaultOcrLanguage, language, ocrChosen, t, type Language } from "./i18n";
 import { createRequestGate } from "./lib/requestGate";
 import { createIndexRevision } from "./lib/indexRevision";
+import { clearRecent, forgetRecent, loadHistory, remember, storeHistory, toggleSaved, type SearchHistory } from "./lib/history";
 
 const PAGE = 30;
 const IDLE: IndexProgress = {
@@ -58,6 +59,9 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
   const [kinds, setKinds] = useState<FileKind[]>([]);
   const [range, setRange] = useState<DateRange>("all");
   const [size, setSize] = useState<SizeRange>("all");
+  const [sort, setSort] = useState<SearchSort>("relevance");
+  const [exporting, setExporting] = useState(false);
+  const [history, setHistory] = useState<SearchHistory>(loadHistory);
   const [helpOpen, setHelpOpen] = useState(false);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [total, setTotal] = useState(0);
@@ -73,6 +77,8 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
   // Picked folders waiting for the file-kind choice, then the ones being added.
   const [pendingFolders, setPendingFolders] = useState<string[] | null>(null);
   const [adding, setAdding] = useState<string[]>([]);
+  // Of those, folders taking over a ready index (a longer wait, its own label).
+  const [importing, setImporting] = useState<string[]>([]);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const searchId = useRef(0);
@@ -110,7 +116,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
       setLoading(true);
       try {
         const response = await backend.search({
-          query: text, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), limit: PAGE, offset,
+          query: text, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), sort, limit: PAGE, offset,
         });
         if (id !== searchId.current || !indexRevision.isCurrent()) return;
         setError(null);
@@ -135,8 +141,48 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         if (id === searchId.current && indexRevision.isCurrent()) setLoading(false);
       }
     },
-    [backend, kinds, range, size, indexRevision],
+    [backend, kinds, range, size, sort, indexRevision],
   );
+
+  const updateHistory = useCallback((change: (current: SearchHistory) => SearchHistory) => {
+    setHistory((current) => {
+      const next = change(current);
+      if (next !== current) storeHistory(next);
+      return next;
+    });
+  }, []);
+
+  // A search the user stayed on (results shown for a moment) goes into the
+  // history; the half-typed searches in between do not.
+  useEffect(() => {
+    if (!submitted.trim() || loading || total === 0) return;
+    const timer = setTimeout(() => updateHistory((h) => remember(h, submitted)), 2000);
+    return () => clearTimeout(timer);
+  }, [submitted, loading, total, updateHistory]);
+
+  const exportResults = async (format: ExportFormat) => {
+    if (!submitted.trim() || exporting) return;
+    setExporting(true);
+    try {
+      const result = await backend.exportResults(
+        {
+          query: submitted, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), sort,
+          limit: 1_000_000, offset: 0,
+        },
+        format,
+        { sheet: t.exporting.sheet, headers: [...t.exporting.headers], kinds: { ...t.kind } },
+        t.exporting.defaultName,
+      );
+      if (result) {
+        setToast(t.exporting.done(result.rows, result.path));
+        updateHistory((h) => remember(h, submitted));
+      }
+    } catch (e) {
+      setToast(t.errors[toApiError(e).code]);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   useEffect(() => {
     let live = true;
@@ -203,19 +249,21 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
     if (paths.length > 0) setPendingFolders(paths);
   };
 
-  const addFolders = async (paths: string[], kinds: FileKind[]) => {
+  const addFolders = async (paths: string[], kinds: FileKind[], packs: Record<string, string>) => {
     setPendingFolders(null);
     // The rows show at once on the Klasörler page, where reading progress lives.
     setAdding(paths);
+    setImporting(paths.filter((path) => packs[path]));
     setView("folders");
     const skipped: { path: string; message: string }[] = [];
     for (const path of paths) {
       try {
-        await backend.addFolder(path, kinds);
+        await backend.addFolder(path, kinds, packs[path] ?? null);
       } catch (e) {
         skipped.push({ path, message: t.errors[toApiError(e).code] });
       }
       setAdding((current) => current.filter((p) => p !== path));
+      setImporting((current) => current.filter((p) => p !== path));
       refreshMeta();
     }
     if (skipped.length === 1 && paths.length === 1) setToast(skipped[0]?.message ?? null);
@@ -296,6 +344,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
     } else if (event.key === "Enter" && selected && event.target !== input.current) {
       open(selected, event.ctrlKey);
     } else if (event.key === "Enter" && event.target === input.current) {
+      updateHistory((h) => remember(h, query));
       // Search now instead of after the typing pause; when the text changed,
       // the `submitted` effect runs it (calling it here too searched twice).
       if (query === submitted) refreshSearch();
@@ -323,6 +372,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         backend={backend}
         folders={folders}
         adding={adding}
+        importing={importing}
         progress={progress}
         semantic={info?.semanticReady ?? false}
         issueCount={issueCount}
@@ -368,6 +418,10 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         onRange={setRange}
         size={size}
         onSize={setSize}
+        sort={sort}
+        onSort={setSort}
+        onExport={(format) => void exportResults(format)}
+        exporting={exporting}
         onHelp={() => setHelpOpen(true)}
         hits={hits}
         total={total}
@@ -396,6 +450,10 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         disabled={firstRun}
         onActivity={() => setView("folders")}
         onHelp={() => setHelpOpen(true)}
+        history={history}
+        onToggleSaved={(q) => updateHistory((h) => toggleSaved(h, q))}
+        onForget={(q) => updateHistory((h) => forgetRecent(h, q))}
+        onClearRecent={() => updateHistory(clearRecent)}
       />
       <div className="body">
         <NavRail
@@ -449,8 +507,9 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
       </footer>
       {pendingFolders !== null && (
         <AddFolderDialog
+          backend={backend}
           paths={pendingFolders}
-          onConfirm={(kinds) => void addFolders(pendingFolders, kinds)}
+          onConfirm={(kinds, packs) => void addFolders(pendingFolders, kinds, packs)}
           onCancel={() => setPendingFolders(null)}
         />
       )}

@@ -1,6 +1,6 @@
 // English UI text, the same shape as tr.ts (the type checker enforces it).
 
-import type { ErrorCode, FailureReason, FileKind, IndexPhase, TextSource } from "../api/types";
+import type { ErrorCode, FailureReason, FileKind, IndexPhase, SearchSort, TextSource } from "../api/types";
 import type { Strings } from "./tr";
 
 export const en: Strings = {
@@ -58,6 +58,17 @@ export const en: Strings = {
     dateOptions: { all: "Any time", week: "Last 7 days", month: "Last 30 days", year: "This year" },
     size: "Size",
     sizeOptions: { all: "Any size", small: "Under 1 MB", medium: "1–10 MB", large: "Over 10 MB" },
+    sort: "Sort",
+    sortOptions: {
+      relevance: "Best match",
+      newest: "Newest first",
+      oldest: "Oldest first",
+      nameAsc: "Name (A–Z)",
+      nameDesc: "Name (Z–A)",
+      largest: "Largest first",
+      smallest: "Smallest first",
+      folder: "Folder",
+    } satisfies Record<SearchSort, string>,
   },
   kind: {
     pdf: "PDF",
@@ -67,6 +78,7 @@ export const en: Strings = {
     presentation: "Presentation",
     official: "Official (UDF/EYP)",
     email: "Email",
+    archive: "Archive (zip)",
     text: "Text",
     log: "Log",
   } satisfies Record<FileKind, string>,
@@ -77,7 +89,8 @@ export const en: Strings = {
     excel: ".xlsx .xlsm .xls .ods",
     presentation: ".pptx .ppt .odp",
     official: ".udf (UYAP) .eyp (e-Yazışma)",
-    email: ".eml .msg (with attachments)",
+    email: ".eml .msg .pst (with attachments)",
+    archive: ".zip .rar .7z (with the files inside)",
     text: ".txt .csv .md .json .xml .html",
     log: ".log (can be large)",
   } satisfies Record<FileKind, string>,
@@ -104,7 +117,7 @@ export const en: Strings = {
     lead: "Click an example to put it in the search box and see its results.",
     tryIt: "Try this search",
     close: "Close",
-    note: "AND, OR, NOT and NEAR are written in capitals; a lowercase \"and\" is an ordinary word. Use the options above the results for file type, date and size.",
+    note: "AND, OR, NOT and NEAR are written in capitals; a lowercase \"and\" is an ordinary word. Fields (ad:, klasör:, tarih: …) work alone or together with words. Use the options above the results for size.",
     sections: [
       {
         title: "Basic search",
@@ -139,6 +152,21 @@ export const en: Strings = {
           { example: "rent~", text: "Also finds words one letter off, short words too (typos, scanning errors)." },
           { example: "accounting~2", text: "Up to two letters off; searches wider." },
           { example: "invoice&", text: "Counts the word's synonyms (receipt) as much as the word." },
+        ],
+      },
+      {
+        title: "By field and date",
+        items: [
+          { example: "ad:petition", text: "In the file name (name: works too)." },
+          { example: "klasör:accounting rent", text: "Only files whose path has this folder name (folder: works too)." },
+          { example: "tür:pdf,word", text: "File type: pdf, word, excel, presentation, image, email, eyp, archive (zip, rar, 7z), text, log (type: works too)." },
+          { example: "konu:\"rent increase\"", text: "Document title, e-mail subject or an official letter's \"Konu:\" line (title:, subject:)." },
+          { example: "yazar:ayşe", text: "The document's author (Word, Excel, PDF properties; author:)." },
+          { example: "kimden:ahmet kime:accounting", text: "E-mail sender and recipient (from:, to:)." },
+          { example: "tarih:03.2024", text: "Documents whose text gives a date in March 2024 (12.03.2024, 12 Mart 2024 …; date:)." },
+          { example: "tarih:01.01.2023..30.06.2023", text: "Between two dates; a single day, month or year works too." },
+          { example: "değişti:2024", text: "When the file was last modified (modified:)." },
+          { example: "invoice -tür:image", text: "A minus sign leaves out files matching that field." },
         ],
       },
     ],
@@ -191,7 +219,30 @@ export const en: Strings = {
     prevPage: "Previous page",
     nextPage: "Next page",
     pageCounter: (page: number, total: number) => `Page ${page + 1} / ${total}`,
+    openMember: "Open this file",
+    prevMatch: "Previous match",
+    nextMatch: "Next match",
+    matchCounter: (hit: number, total: number) => `Match ${hit + 1} of ${total}`,
+    marksLoading: "Marking the words on the page…",
     matches: (n: number) => (n === 0 ? "No matches" : `${n} ${n === 1 ? "match" : "matches"}`),
+  },
+  pack: {
+    share: "Share index",
+    shareHelp: "Saves what was read from this folder to a file. Another computer adding the same folder uses it instead of reading every file again.",
+    sharing: "Saving…",
+    shared: (files: string) => `Index saved (${files} files). Use it when adding this folder on another computer.`,
+    found: "A ready index exists for this folder",
+    chosen: "Chosen index",
+    use: "Use the ready index",
+    useHelp: "Files are not read again; only those changed since the index was made are read.",
+    detail: (computer: string | null, date: string, files: string) =>
+      `${computer ? `${computer} · ` : ""}${date} · ${files} files`,
+    source: (folder: string) => `Made for: ${folder}`,
+    dates: (first: string, last: string, scanned: string | null) =>
+      `Documents dated ${first === last ? first : `${first} – ${last}`}${scanned ? ` · last full scan: ${scanned}` : ""}`,
+    choose: "Choose index file…",
+    remove: "Don't use",
+    importing: "Taking over the ready index…",
   },
   folders: {
     title: "Folders",
@@ -270,7 +321,9 @@ export const en: Strings = {
     count: (n: number) => `${n} ${n === 1 ? "file" : "files"}`,
     reasons: {
       encrypted: { title: "Password protected", help: "The file is password protected and could not be opened. Put a copy without a password in the folder to search it." },
-      access_denied: { title: "Access denied", help: "Windows did not allow reading this file, or it is open in another program. Close it and try again." },
+      access_denied: { title: "Access denied", help: "Windows did not allow reading this file. Check the file's permissions or your access to the share." },
+      network: { title: "Network connection lost", help: "The share or cloud folder holding this file could not be reached (tried three times). The next scan reads it again by itself." },
+      in_use: { title: "File open in another program", help: "Another program or user had the file locked (tried three times). The next scan reads it again by itself." },
       too_large: { title: "Reading limit exceeded", help: "The file exceeds its format's size, image or cell limit. Check the details, then split it into smaller files and try again." },
       timeout: { title: "Timed out", help: "Recognizing the page did not finish in time. This happens on very large or complex pages; try again." },
       engine_missing: { title: "Reading component missing", help: "The text recognition or PDF component could not be loaded. Reinstalling the app fixes this." },
@@ -319,6 +372,8 @@ export const en: Strings = {
           ? `${unread} ${unread === 1 ? "file" : "files"} not read; the next scan finishes them.`
           : `${pending} ${pending === 1 ? "file is" : "files are"} waiting for the semantic index; the next scan finishes them.`,
     resume: "Finish now",
+    foundStage: "Files found",
+    queuedStage: "To read (new or changed)",
     textStage: "Text read",
     embedDetailLabel: "Current file",
     embedStage: "Semantic index",
@@ -367,6 +422,28 @@ export const en: Strings = {
       `Zoria Arşiv v${version} will be downloaded and installed, and the app will restart. Continue?`,
     updateInstalling: "Downloading the update…",
   },
+  exporting: {
+    button: "Export",
+    title: "Save all results to an Excel or CSV file",
+    xlsx: "Excel file (.xlsx)",
+    csv: "CSV file (.csv)",
+    working: "Saving…",
+    done: (rows: number, path: string) => `${rows.toLocaleString("en-US")} results saved: ${path}`,
+    note: "All results are saved in the chosen order; the first 2,000 include an excerpt.",
+    defaultName: "search-results",
+    sheet: "Results",
+    headers: ["No", "File name", "Folder", "Type", "Size (bytes)", "Modified", "Pages", "Matched page", "Excerpt", "Full path"],
+  },
+  history: {
+    open: "Search history",
+    recent: "Recent searches",
+    saved: "Saved searches",
+    save: "Save this search",
+    unsave: "Remove from saved searches",
+    forget: "Remove from history",
+    clear: "Clear recent searches",
+    empty: "Your searches are listed here. Star a search you use often to keep it.",
+  },
   errors: {
     folder_missing: "The folder was not found or cannot be accessed.",
     folder_duplicate: "This folder is already in the archive.",
@@ -383,6 +460,11 @@ export const en: Strings = {
     preview_unavailable: "An image of this page could not be created.",
     update_failed: "The update could not be installed. Try again later.",
     ocr_language_unavailable: "This document language is unavailable; its data is not installed.",
+    pack_invalid: "This file is not a Zoria Arşiv index, or it is damaged.",
+    pack_unsupported: "This index was made by a newer Zoria Arşiv. Update the app first.",
+    pack_write: "The index could not be saved. Check that you can write there and that there is free space.",
+    member_unavailable: "This file could not be taken out of the archive. The archive may have moved, changed or be password protected.",
+    export_failed: "The results could not be saved. Check that you can write to the chosen place and that the file is not open in Excel.",
     internal: "An unexpected error occurred.",
   } satisfies Record<ErrorCode, string>,
   retry: "Try again",

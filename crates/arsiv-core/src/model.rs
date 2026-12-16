@@ -20,11 +20,14 @@ pub enum FileKind {
     Email,
     /// Turkish official documents: UYAP `.udf`, e-Yazışma `.eyp` packages.
     Official,
+    /// Archives (`.zip`, `.rar`, `.7z`): a listing of their members, then
+    /// each member the app reads with its own reader.
+    Archive,
 }
 
 impl FileKind {
     /// Every kind, in the order the UI lists them.
-    pub const ALL: [FileKind; 9] = [
+    pub const ALL: [FileKind; 10] = [
         FileKind::Pdf,
         FileKind::Image,
         FileKind::Word,
@@ -32,6 +35,7 @@ impl FileKind {
         FileKind::Presentation,
         FileKind::Official,
         FileKind::Email,
+        FileKind::Archive,
         FileKind::Text,
         FileKind::Log,
     ];
@@ -39,7 +43,7 @@ impl FileKind {
     /// The default selection: every kind except `Log`. A folder with no
     /// stored selection indexes these (so folders added before `Log` existed
     /// keep exactly what they had).
-    pub const DEFAULT: [FileKind; 8] = [
+    pub const DEFAULT: [FileKind; 9] = [
         FileKind::Pdf,
         FileKind::Image,
         FileKind::Word,
@@ -47,6 +51,7 @@ impl FileKind {
         FileKind::Presentation,
         FileKind::Official,
         FileKind::Email,
+        FileKind::Archive,
         FileKind::Text,
     ];
 
@@ -61,6 +66,7 @@ impl FileKind {
             FileKind::Presentation => "presentation",
             FileKind::Email => "email",
             FileKind::Official => "official",
+            FileKind::Archive => "archive",
         }
     }
 
@@ -75,6 +81,7 @@ impl FileKind {
             "presentation" => Some(FileKind::Presentation),
             "email" => Some(FileKind::Email),
             "official" => Some(FileKind::Official),
+            "archive" => Some(FileKind::Archive),
             _ => None,
         }
     }
@@ -90,12 +97,25 @@ impl FileKind {
             "xlsx" | "xlsm" | "xls" | "ods" => Some(FileKind::Excel),
             "pptx" | "ppt" | "odp" => Some(FileKind::Presentation),
             "udf" | "eyp" => Some(FileKind::Official),
-            "eml" | "msg" => Some(FileKind::Email),
+            "eml" | "msg" | "pst" => Some(FileKind::Email),
+            "zip" | "rar" | "7z" => Some(FileKind::Archive),
             "txt" | "csv" | "md" | "json" | "xml" | "html" | "htm" => Some(FileKind::Text),
             "log" => Some(FileKind::Log),
             _ => None,
         }
     }
+}
+
+/// A word on a page image, as fractions (0..1) of the page's width and
+/// height, so it scales with any rendered size of the page.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WordBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,11 +163,37 @@ pub struct ExtractedDocument {
     /// went through OCR). A file read with another language than the
     /// current setting is read again (see `Catalog::is_current`).
     pub ocr_language: Option<String>,
+    /// Properties the file itself records (PDF info, Office core
+    /// properties); searched with `yazar:` and `konu:`.
+    pub meta: DocMeta,
+}
+
+/// Document properties kept in the catalog next to the pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocMeta {
+    pub author: Option<String>,
+    pub title: Option<String>,
+}
+
+impl DocMeta {
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none() && self.title.is_none()
+    }
+
+    /// Trimmed, length-capped, and `None` for blank values.
+    pub fn new(author: Option<&str>, title: Option<&str>) -> Self {
+        let clean = |value: Option<&str>| {
+            value
+                .map(|v| v.trim().chars().take(500).collect::<String>())
+                .filter(|v| !v.is_empty())
+        };
+        Self { author: clean(author), title: clean(title) }
+    }
 }
 
 impl ExtractedDocument {
     pub fn new(kind: FileKind, pages: Vec<PageText>) -> Self {
-        Self { kind, pages, ocr_language: None }
+        Self { kind, pages, ocr_language: None, meta: DocMeta::default() }
     }
 
     /// Pages whose text came from OCR (failed pages produced no text).
@@ -187,6 +233,7 @@ mod tests {
                 PageText::new(2, "katman".into(), TextSource::TextLayer, None),
             ],
             ocr_language: None,
+            meta: DocMeta::default(),
         };
         assert_eq!(document.ocr_pages(), 1);
         assert_eq!(document.failed_pages(), 1);
@@ -219,8 +266,12 @@ mod tests {
             ("a.ppt", FileKind::Presentation),
             ("a.msg", FileKind::Email),
             ("a.MSG", FileKind::Email),
+            ("posta.pst", FileKind::Email),
             ("a.html", FileKind::Text),
             ("a.htm", FileKind::Text),
+            ("a.zip", FileKind::Archive),
+            ("a.RAR", FileKind::Archive),
+            ("a.7z", FileKind::Archive),
         ] {
             assert_eq!(kind(name), Some(expected), "{name}");
         }

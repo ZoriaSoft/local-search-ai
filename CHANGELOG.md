@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.0 — 2026-12-16
+
+- Sort results by date, name, size or folder as well as by relevance; the
+  order covers the whole result set. "Export" saves all results of a search
+  to Excel (.xlsx) or CSV. The last 15 searches and up to 30 saved ones are
+  kept on this computer and offered under the search box.
+- Field search: name:, folder:, type:, author:, title:/subject:, from:, to:
+  (Turkish names work too). date: finds dates written inside documents
+  (12.03.2024, 12 Mart 2024, a month, a year or a range), modified: the
+  file date. Author and title come from PDF and Office properties, sender
+  and recipients from e-mails and e-Yazışma packages.
+- ZIP, 7z and RAR archives are read: every name inside is searchable, and
+  each member the app can read is read with its own reader, within size
+  limits. "Open this file" in the preview opens a member from a read-only
+  copy. RAR uses the tar.exe that ships with Windows 10 1803 and later.
+  Outlook data files (.pst) are read item by item with their folders,
+  headers and attachments; .ost files are not.
+- Scanned pages: the words a search matched are marked on the page image,
+  with buttons to step to the previous and next match across pages.
+- Share a folder's index: "Share index" saves what was read from a folder
+  (text, OCR results, semantic vectors, unreadable files) to a .zarsiv file.
+  Another computer that adds the same folder, under any path, starts from
+  it and reads only the files changed since.
+- Network folders: each file is read once over the network, dropped
+  connections and files open in another program are retried and listed
+  separately if they still fail, and semantic indexing runs after the scan
+  instead of slowing it. OneDrive and SharePoint placeholders are no longer
+  skipped.
+- Large folders scan faster, and thousands of good PDFs no longer fail as
+  damaged in very large folders. OCR time limits no longer trip on a busy
+  computer.
+
 ## 0.5.0 — 2026-11-28
 
 - Word and PowerPoint 97-2003 files (.doc, .ppt) are read without Office or

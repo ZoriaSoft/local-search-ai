@@ -7,11 +7,15 @@ Timestamps are Unix seconds (UTC). Errors reject the `invoke` promise with `ApiE
 ## Types
 
 ```ts
-type FileKind = "pdf" | "image" | "word" | "excel" | "presentation" | "official" | "email" | "text" | "log";
-// pdf .pdf · image .jpg .jpeg .png .tif .tiff .bmp · word .docx .odt .rtf · excel .xlsx .xlsm .xls .ods
-// presentation .pptx .odp (page = slide) · official .udf (UYAP) .eyp (e-Yazışma: page 1 metadata,
-// then cover letter and attachments; encrypted content = failed page) · email .eml (page 1 headers
-// and body, then attachments) · text .txt .csv .md .json .xml .html .htm
+type FileKind = "pdf" | "image" | "word" | "excel" | "presentation" | "official" | "email" | "archive" | "text" | "log";
+// pdf .pdf · image .jpg .jpeg .png .tif .tiff .bmp · word .docx .doc .odt .rtf · excel .xlsx .xlsm .xls .ods
+// presentation .pptx .ppt .odp (page = slide) · official .udf (UYAP) .eyp (e-Yazışma: page 1 metadata,
+// then cover letter and attachments; encrypted content = failed page) · email .eml .msg (page 1 headers
+// and body, then attachments) .pst (Outlook data file: page 1 lists the folders, then one page per item
+// headed "Folder: …", then its attachments; .ost is not read) · archive .zip .7z .rar (page 1 lists every
+// member, then each readable member with its own reader, its first page headed by its file name;
+// archives inside archives are listed, not opened)
+// text .txt .csv .md .json .xml .html .htm
 // log .log (not in a new folder's default selection)
 
 interface ApiError { code: ErrorCode; message: string }   // message: English diagnostic
@@ -20,7 +24,17 @@ type ErrorCode =
   | "file_missing" | "not_indexed"
   | "index_busy" | "index_io" | "ocr_unavailable" | "pdf_unavailable"
   | "query_empty" | "preview_unavailable" | "update_failed"
-  | "ocr_language_unavailable" | "internal";
+  | "ocr_language_unavailable"
+  | "pack_invalid" | "pack_unsupported" | "pack_write" | "export_failed" | "member_unavailable" | "internal";
+
+// Index pack (`.zarsiv`): one folder's catalog records with folder-relative
+// paths, made on any computer (crates/arsiv-core/src/pack.rs).
+interface PackInfo {
+  path: string; createdAt: number;   // unix seconds
+  computer: string | null;           // COMPUTERNAME of the maker
+  sourceFolder: string;              // the folder's path on that computer
+  fileCount: number; sizeBytes: number; appVersion: string;
+}
 
 interface FolderInfo {
   id: number; path: string;
@@ -64,8 +78,20 @@ interface SearchRequest {
   kinds: FileKind[];          // empty = all
   modifiedAfter: number | null;
   modifiedBefore: number | null;
+  minSize?: number | null;    // bytes, inclusive
+  maxSize?: number | null;
+  sort?: SearchSort;          // absent = "relevance"
   limit: number;              // 1..200
   offset: number;
+}
+// "relevance" ranks; every other order sorts the whole result set (not only the page shown):
+// newest/oldest by file date, nameAsc/nameDesc by file name (Turkish alphabet, numbers by value),
+// largest/smallest by size, folder by folder then name.
+type SearchSort = "relevance" | "newest" | "oldest" | "nameAsc" | "nameDesc" | "largest" | "smallest" | "folder";
+
+type ExportFormat = "xlsx" | "csv";
+interface ExportLabels {           // the exported file's words, in the UI language
+  sheet: string; headers: string[]; kinds: Record<string, string>;
 }
 
 interface Snippet {
@@ -109,6 +135,13 @@ interface DocumentView {
 interface PageImage {
   page: number; width: number; height: number;
   dataUrl: string;             // "data:image/jpeg;base64,…" (CSP img-src data:)
+}
+
+// A word on a scanned page, in fractions (0..1) of the page image (Tesseract TSV word boxes).
+interface WordBox { text: string; x: number; y: number; w: number; h: number }
+interface PageMatches {
+  page: number;
+  boxes: WordBox[];            // reading order; empty for pages with a text layer or no OCR words
 }
 
 interface UpdateInfo {
@@ -158,7 +191,10 @@ interface Notices {
 |---|---|---|
 | `app_info` | – | `AppInfo` |
 | `list_folders` | – | `FolderInfo[]` |
-| `add_folder` | `{ path: string, kinds?: FileKind[] }` | `FolderInfo` (starts indexing that folder; `kinds` omitted = all; `[]` → `kinds_empty`) |
+| `add_folder` | `{ path: string, kinds?: FileKind[], pack?: string \| null }` | `FolderInfo` (starts indexing that folder; `kinds` omitted = all; `[]` → `kinds_empty`). With `pack`: the pack is copied locally, its records are re-rooted at `path` (kinds filtered, vectors kept only for the same `VECTOR_ID`, failures only for the same extractor generation), then the folder scan rebuilds the search index and reads only files whose size/mtime differ. A running scan is cancelled for the import and resumed. Bad pack → `pack_invalid`, newer format → `pack_unsupported`; no folder is added then |
+| `export_folder_pack` | `{ id: number, path: string }` | `PackInfo` — writes the folder's pack to `path` (built in local scratch, copied beside `path` under a temporary name, then renamed); consistent snapshot while indexing goes on; write failure → `pack_write` |
+| `pack_info` | `{ path: string }` | `PackInfo` (`pack_invalid` / `pack_unsupported`) |
+| `find_folder_pack` | `{ path: string }` | `PackInfo \| null` — the pack saved inside that folder as `Zoria Arşiv dizini.zarsiv` |
 | `set_folder_kinds` | `{ id: number, kinds: FileKind[] }` | `FolderInfo` — stored per folder; records of unselected kinds are dropped, newly selected kinds are scanned; `[]` → `kinds_empty`, unknown id → `folder_missing` |
 | `set_folder_schedule` | `{ id: number, schedule: FolderSchedule \| null }` | `FolderInfo` — timed updates (see `FolderSchedule` in `src/api/types.ts`); `null` = watched live; invalid → `schedule_invalid` |
 | `cancel_indexing` | – | `boolean` — false when nothing was running; returns at once, outcome via `index://progress` |
@@ -171,13 +207,27 @@ interface Notices {
 | `list_failures` | `{ folderId: number \| null }` | `FailureInfo[]` |
 | `retry_failures` | `{ folderId: number \| null }` | `number` (files queued for an immediate re-read) |
 | `search` | `{ request: SearchRequest }` | `SearchResponse` |
+| `export_results` | `{ request: SearchRequest, format: ExportFormat, path: string, labels: ExportLabels }` | `number` — rows written. Every result of the search (limit/offset ignored), in its sort order: no., file name, folder, kind, size (bytes), modified, pages, matched page, excerpt, full path (titles from `labels.headers`). `.xlsx` is a one-sheet workbook with a frozen, filtered header row; `.csv` is UTF-8 with BOM and `;` separators. Written beside `path` under a temporary name, then renamed; failure → `export_failed` |
 | `get_document` | `{ path: string, query: string }` | `DocumentView` |
 | `get_page_image` | `{ path: string, page: number, width: number }` | `PageImage` — PDF page (pdfium) or the image itself, scaled to `width` (clamped 200–2400) px; Word/Excel → `preview_unavailable`; LRU-cached |
+| `get_page_matches` | `{ path: string, page: number, query: string }` | `PageMatches` — the words of an OCR'd page that the query's terms match (same folding, wildcards and typo tolerance as the text highlights), from Tesseract's word boxes; the page is read again only when its boxes are not cached (16 pages) |
+| `open_archive_member` | `{ path: string, page: number }` | `void` — the file inside an indexed archive that `page` comes from (matched through the listing on page 1, in member order) is copied read-only into a new folder under `%TEMP%\Zoria Arşiv\arşivden açılan` and opened in its default program; copies older than a day are removed on the next call. Not an archive, the listing page, a member no longer in the archive, or an encrypted member → `member_unavailable` |
 | `check_update` | – | `UpdateInfo` (GitHub Releases `latest.json`; `enabled:false` without a configured key) |
 | `install_update` | – | `void` — downloads, verifies the signature, installs, restarts |
 | `open_path` | `{ path: string }` | `void` (default app) |
 | `reveal_path` | `{ path: string }` | `void` (Explorer, file selected) |
 | `third_party_notices` | – | `Notices` |
+
+## Query syntax
+
+Plain words rank as before. Fields narrow the result set (`crates/arsiv-core/src/query.rs`):
+`ad:` file name · `klasör:` folder path · `tür:pdf,word` kind · `yazar:` document author ·
+`konu:` title, e-mail subject or an official letter's "Konu:" line · `kimden:` / `kime:`
+e-mail and EYP sender / recipients · `tarih:` a date written in the text (`12.03.2024`,
+`12 Mart 2024`, `03.2024`, `2024`, `2023..2024`, open ends `..2020`) · `değişti:` the file
+date, same forms. Quoted values keep spaces (`konu:"kira artışı"`), `-klasör:yedek` rules a
+field out, English names work too (`name:`, `type:`, `date:`, `from:`). Field values fold
+Turkish letters and case like the text does. An unknown name (`saat:10`) stays a plain word.
 
 ## Events (`listen(name)`)
 

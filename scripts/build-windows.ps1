@@ -31,6 +31,11 @@ try {
     $vcrt = Join-Path $root "resources\vcrt"
     New-Item -ItemType Directory -Force -Path $vcrt | Out-Null
     $vsRoots = @("${env:ProgramFiles(x86)}\Microsoft Visual Studio", "$env:ProgramFiles\Microsoft Visual Studio")
+    # Build Tools may be installed anywhere (e.g. another drive): ask vswhere.
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsRoots += @(& $vswhere -products * -property installationPath | Where-Object { $_ })
+    }
     $crtDir = Get-ChildItem $vsRoots -Recurse -Directory -Filter "Microsoft.VC14*.CRT" -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match '\\Redist\\MSVC\\[0-9.]+\\x64\\' } |
         Sort-Object FullName -Descending | Select-Object -First 1

@@ -1,9 +1,10 @@
 // Browser-only mock backend (used when not running inside Tauri), with
 // realistic Turkish fixtures so every UI state can be rendered and reviewed.
 
+import type { SearchSort } from "./types";
 import { asciiFold, matchRanges, queryTerms, turkishLower } from "../lib/turkish";
 import type { Backend } from "./client";
-import { FILE_KINDS } from "./types";
+import { FILE_KINDS, PACK_FILE_NAME } from "./types";
 import type {
   AppInfo,
   DocumentView,
@@ -12,7 +13,9 @@ import type {
   FolderInfo,
   IndexProgress,
   OcrLanguageInfo,
+  PackInfo,
   PageImage,
+  PageMatches,
   PageView,
   UpdateInfo,
   SearchHit,
@@ -36,6 +39,22 @@ interface MockDoc {
 }
 
 const DAY = 86_400;
+
+function mockPack(path: string, sourceFolder: string, fileCount: number): PackInfo {
+  return {
+    path,
+    createdAt: Math.floor(Date.now() / 1000) - 2 * 3600,
+    lastScanAt: Math.floor(Date.now() / 1000) - 3 * 3600,
+    oldestModified: Date.UTC(2014, 2, 3) / 1000,
+    newestModified: Math.floor(Date.now() / 1000) - 5 * 86400,
+    failureCount: 3,
+    computer: "MUHASEBE-PC",
+    sourceFolder,
+    fileCount,
+    sizeBytes: fileCount * 61_000,
+    appVersion: "0.6.0",
+  };
+}
 const NOW = Math.floor(Date.now() / 1000);
 const FLOOR = 0.6;
 
@@ -173,7 +192,8 @@ const kindOf = (path: string): FileKind => {
   if (["xlsx", "xlsm", "xls", "ods"].includes(ext)) return "excel";
   if (["pptx", "ppt", "odp"].includes(ext)) return "presentation";
   if (ext === "udf" || ext === "eyp") return "official";
-  if (ext === "eml" || ext === "msg") return "email";
+  if (ext === "eml" || ext === "msg" || ext === "pst") return "email";
+  if (["zip", "rar", "7z"].includes(ext)) return "archive";
   if (["txt", "csv", "md", "json", "xml", "html", "htm"].includes(ext)) return "text";
   return "image";
 };
@@ -210,6 +230,46 @@ function mockPageImage(text: string, page: number, width: number): PageImage {
     .join("");
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 595 842"><rect width="595" height="842" fill="#fbfaf7"/>${body}</svg>`;
   return { page, width, height, dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` };
+}
+
+/** Boxes of the matching words on mockPageImage's page: the same line
+ *  wrapping, with Georgia 15px taken as 7.4 units a character. */
+function mockPageMatches(text: string, page: number, terms: string[]): PageMatches {
+  const lines = text.split("\n").flatMap((line) => line.match(/.{1,64}(\s|$)/g) ?? [line]);
+  const boxes = lines.flatMap((raw, i) => {
+    const line = raw.trim();
+    return matchRanges(line, terms).map(([start, end]) => ({
+      text: line.slice(start, end),
+      x: (56 + start * 7.4) / 595,
+      y: (96 + i * 22 - 13) / 842,
+      w: ((end - start) * 7.4) / 595,
+      h: 18 / 842,
+    }));
+  });
+  return { page, boxes };
+}
+
+/** The engine's result orders, on the demo documents. */
+function sortMock<T extends { d: { path: string; modified: number; size: number } }>(rows: T[], sort: SearchSort | undefined): T[] {
+  const name = (p: string) => p.split("\\").pop() ?? p;
+  const folder = (p: string) => p.split("\\").slice(0, -1).join("\\");
+  const by = (key: (row: T) => string | number, descending = false) =>
+    [...rows].sort((a, b) => {
+      const x = key(a);
+      const y = key(b);
+      const order = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "tr");
+      return descending ? -order : order;
+    });
+  switch (sort) {
+    case "newest": return by((r) => r.d.modified, true);
+    case "oldest": return by((r) => r.d.modified);
+    case "nameAsc": return by((r) => name(r.d.path));
+    case "nameDesc": return by((r) => name(r.d.path), true);
+    case "largest": return by((r) => r.d.size, true);
+    case "smallest": return by((r) => r.d.size);
+    case "folder": return by((r) => `${folder(r.d.path)}\u0000${name(r.d.path)}`);
+    default: return rows;
+  }
 }
 
 export function createMockBackend(): Backend {
@@ -327,7 +387,7 @@ export function createMockBackend(): Backend {
 
   return {
     appInfo: async (): Promise<AppInfo> => ({
-      version: "0.5.0",
+      version: "0.6.0",
       ocrReady: !new URLSearchParams(location.search).has("noocr"),
       ocrDetail: new URLSearchParams(location.search).has("noocr")
         ? "Tesseract model not found: C:\\Program Files\\Zoria Arşiv\\tessdata\\tur.traineddata"
@@ -342,7 +402,21 @@ export function createMockBackend(): Backend {
     // `?missing` marks the second folder as gone, to review that state.
     listFolders: async () =>
       folders.map((f) => ({ ...f, missing: new URLSearchParams(location.search).has("missing") && f.id === 2 })),
-    addFolder: async (path, kinds) => {
+    // Index packs: a pack "exists" in any folder whose path mentions "Ortak".
+    exportFolderPack: async (id, folderPath) => {
+      const folder = folders.find((f) => f.id === id);
+      if (!folder) throw { code: "folder_missing", message: String(id) };
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return mockPack(`${folderPath}\\${PACK_FILE_NAME}`, folderPath, folder.indexedCount);
+    },
+    findFolderPack: async (folderPath) =>
+      /ortak/i.test(folderPath) ? mockPack(`${folderPath}\\${PACK_FILE_NAME}`, "Z:\\Ortak Arşiv", 41_812) : null,
+    pickPack: async () => {
+      const path = window.prompt("Dizin dosyası", "D:\\Yedek\\Ortak Arşiv.zarsiv");
+      return path ? mockPack(path, "\\\\sunucu\\ortak\\Arşiv", 12_406) : null;
+    },
+    addFolder: async (path, kinds, pack) => {
+      if (pack) await new Promise((resolve) => setTimeout(resolve, 900));
       if (kinds.length === 0) throw { code: "kinds_empty", message: "Select at least one file kind" };
       const folder: FolderInfo = {
         id: nextId++, path, fileCount: 0, indexedCount: 0, failedCount: 0, lowConfidenceCount: 0, partialCount: 0,
@@ -465,7 +539,7 @@ export function createMockBackend(): Backend {
         .filter((d) => !scored.some((x) => x.d.path === d.path))
         .filter((d) => !request.kinds.length || request.kinds.includes(d.kind))
         .filter((d) => terms.every((t) => fold(d.path.split("\\").pop() ?? "").includes(fold(t))));
-      const all = [...named.map((d) => ({ d, score: 0, best: 0, nameOnly: true })), ...scored.map((x) => ({ ...x, nameOnly: false }))];
+      const all = sortMock([...named.map((d) => ({ d, score: 0, best: 0, nameOnly: true })), ...scored.map((x) => ({ ...x, nameOnly: false }))], request.sort);
       const page = all.slice(request.offset, request.offset + request.limit).map(({ d, score, best, nameOnly }) => {
         const text = nameOnly ? "" : (d.pages[best]?.text ?? "").replace(/\s+/g, " ");
         return {
@@ -488,6 +562,11 @@ export function createMockBackend(): Backend {
       void hits;
       return { total: all.length, hits: page, tookMs: Math.round(performance.now() - started) };
     },
+    async exportResults(request, format, _labels, defaultName) {
+      await delay(400);
+      const response = await this.search({ ...request, offset: 0, limit: 100_000 });
+      return { path: `C:\\Users\\Demo\\Documents\\${defaultName}.${format}`, rows: response.total };
+    },
     getDocument: async (path, query): Promise<DocumentView> => {
       const d = DOCS.find((x) => x.path === path);
       if (!d) throw { code: "not_indexed", message: path };
@@ -507,6 +586,14 @@ export function createMockBackend(): Backend {
       await delay(150);
       return mockPageImage(p.error ? "" : p.text, page, width);
     },
+    getPageMatches: async (path, page, query) => {
+      const d = DOCS.find((x) => x.path === path);
+      if (!d) throw { code: "not_indexed", message: path };
+      const p = d.pages[page];
+      if ((d.kind !== "pdf" && d.kind !== "image") || !p || p.error || p.source !== "ocr") return { page, boxes: [] };
+      await delay(300);
+      return mockPageMatches(p.text, page, queryTerms(query));
+    },
     // `?update` simulates a published release.
     checkUpdate: async (): Promise<UpdateInfo> => {
       const available = new URLSearchParams(location.search).has("update");
@@ -516,6 +603,7 @@ export function createMockBackend(): Backend {
       await delay(800);
     },
     openPath: async () => {},
+    openArchiveMember: async () => {},
     revealPath: async () => {},
     openUrl: async (url) => {
       window.open(url, "_blank", "noopener");

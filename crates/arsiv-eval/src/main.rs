@@ -551,6 +551,7 @@ fn main() -> Result<()> {
                 println!("FAILED {} :: {}", failure.path, failure.error);
             }
         }
+        "scalebench" => scalebench(&options)?,
         "search" => {
             let [_, data, query] = options.positional.as_slice() else { bail!("search <data_dir> <query>") };
             let engine = open(&options, data)?;
@@ -717,8 +718,111 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Bytes under `dir`, recursively.
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => dir_bytes(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
+    sorted[rank.min(sorted.len() - 1)]
+}
+
+/// `scalebench <data_dir> <queries.txt> [--rounds N] [--out FILE]`: start-up time of an already
+/// built index, folder/failure listing time, search latency percentiles (first 50 results, like
+/// the app's first page), the first hit's preview time and the on-disk size of every part.
+fn scalebench(options: &Options) -> Result<()> {
+    let [_, data, queries] = options.positional.as_slice() else { bail!("scalebench <data_dir> <queries.txt>") };
+    let started = Instant::now();
+    let engine = open(options, data)?;
+    let open_ms = ms_since(started);
+    let documents = engine.document_count()?;
+    let started = Instant::now();
+    let folders = engine.folders()?;
+    let folders_ms = ms_since(started);
+    let started = Instant::now();
+    let failures = engine.failures(None)?.len();
+    let failures_ms = ms_since(started);
+    let queries: Vec<String> = std::fs::read_to_string(queries)
+        .with_context(|| format!("read {queries}"))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let rounds = options.named_usize("rounds").unwrap_or(3).max(1);
+    let mut search_ms = Vec::new();
+    let mut preview_ms = Vec::new();
+    let mut rows = Vec::new();
+    for round in 0..rounds {
+        for query in &queries {
+            let started = Instant::now();
+            let response = engine.search(&request(query, 50))?;
+            let took = ms_since(started);
+            search_ms.push(took);
+            let mut preview = None;
+            if let Some(hit) = response.hits.first() {
+                let started = Instant::now();
+                engine.document(&hit.path, query)?;
+                let took = ms_since(started);
+                preview_ms.push(took);
+                preview = Some(took);
+            }
+            if round == 0 {
+                rows.push(json!({"query": query, "total": response.total, "ms": took, "previewMs": preview}));
+            }
+        }
+    }
+    search_ms.sort_by(f64::total_cmp);
+    preview_ms.sort_by(f64::total_cmp);
+    let mut sizes = serde_json::Map::new();
+    for entry in std::fs::read_dir(data)?.flatten() {
+        let path = entry.path();
+        let bytes = if path.is_dir() { dir_bytes(&path) } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
+        sizes.insert(entry.file_name().to_string_lossy().into_owned(), json!(bytes));
+    }
+    let report = json!({
+        "documents": documents,
+        "folders": folders.len(),
+        "failures": failures,
+        "openMs": open_ms,
+        "foldersMs": folders_ms,
+        "failuresMs": failures_ms,
+        "searches": search_ms.len(),
+        "searchP50Ms": percentile(&search_ms, 50.0),
+        "searchP95Ms": percentile(&search_ms, 95.0),
+        "searchMaxMs": search_ms.last().copied().unwrap_or(0.0),
+        "previewP50Ms": percentile(&preview_ms, 50.0),
+        "previewP95Ms": percentile(&preview_ms, 95.0),
+        "dataBytes": sizes,
+        "peakRssMiB": peak_rss_kib().map(|k| k as f64 / 1024.0),
+        "queries": rows,
+    });
+    let text = serde_json::to_string_pretty(&report)?;
+    if let Some(out) = options.named.get("out") {
+        std::fs::write(out, &text).with_context(|| format!("write {out}"))?;
+    }
+    println!("{text}");
+    Ok(())
+}
+
+fn ms_since(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
 fn request(query: &str, limit: usize) -> SearchRequest {
-    SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, limit, offset: 0 }
+    SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, sort: Default::default(), limit, offset: 0 }
 }
 
 #[derive(Deserialize)]

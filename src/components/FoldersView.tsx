@@ -19,6 +19,8 @@ interface Props {
   onAddFolder: () => void;
   /** Folders picked and being added: shown at once, before the backend answers. */
   adding: string[];
+  /** Of `adding`, folders taking over a ready index. */
+  importing: string[];
   onFoldersChanged: () => void;
   onShowIssues: () => void;
   onError: (message: string) => void;
@@ -26,7 +28,7 @@ interface Props {
 
 
 /** Folder management: the running scan, then one row per watched folder. */
-export function FoldersView({ backend, folders, adding, progress, semantic, issueCount, onAddFolder, onFoldersChanged, onShowIssues, onError }: Props) {
+export function FoldersView({ backend, folders, adding, importing, progress, semantic, issueCount, onAddFolder, onFoldersChanged, onShowIssues, onError }: Props) {
   // Folder whose kinds are being edited, and the unsaved choice.
   const [editing, setEditing] = useState<{ id: number; kinds: FileKind[] } | null>(null);
   // Folder whose update timing is being edited.
@@ -59,6 +61,22 @@ export function FoldersView({ backend, folders, adding, progress, semantic, issu
   };
 
   const reindex = (id: number | null) => backend.reindex(id).catch(fail);
+
+  // "Dizini paylaş": the folder being saved, then the last saved one's result.
+  const [sharing, setSharing] = useState<number | null>(null);
+  const [shared, setShared] = useState<{ id: number; files: number } | null>(null);
+  const share = async (folder: FolderInfo) => {
+    setShared(null);
+    setSharing(folder.id);
+    try {
+      const pack = await backend.exportFolderPack(folder.id, folder.path);
+      if (pack) setShared({ id: folder.id, files: pack.fileCount });
+    } catch (error) {
+      fail(error);
+    } finally {
+      setSharing(null);
+    }
+  };
 
   // "Şimdi tamamla" after a cancel: only semantic indexes left → embed them
   // now; unread files (or nothing known) → a rescan, which embeds after.
@@ -93,7 +111,8 @@ export function FoldersView({ backend, folders, adding, progress, semantic, issu
 
   // Two stages, told apart: text read (keyword search works) and the
   // semantic index (embedding), which can trail far behind.
-  const showText = progress.phase !== "embedding" && progress.total > 0;
+  const listing = progress.phase === "scanning" && (progress.found ?? 0) > 0;
+  const showText = progress.phase !== "embedding" && progress.phase !== "scanning" && progress.total > 0;
   const showEmbed = (progress.embedTotal ?? 0) > 0;
   // The chunk/seconds line stays apart from the path: the path line is
   // right-to-left (ellipsis on the left), which garbled "0 / 3" into "3 / 0".
@@ -131,8 +150,20 @@ export function FoldersView({ backend, folders, adding, progress, semantic, issu
           <div className="progress-bar" aria-hidden="true">
             <div style={{ transform: `scaleX(${ratio})` }} />
           </div>
-          {(showText || showEmbed) && (
+          {(listing || showText || showEmbed) && (
             <dl className="progress-stages">
+              {listing && (
+                <>
+                  <div>
+                    <dt>{t.index.foundStage}</dt>
+                    <dd>{formatCount(progress.found ?? 0)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t.index.queuedStage}</dt>
+                    <dd>{formatCount(progress.queued ?? 0)}</dd>
+                  </div>
+                </>
+              )}
               {showText && (
                 <div>
                   <dt>{t.index.textStage}</dt>
@@ -259,11 +290,25 @@ export function FoldersView({ backend, folders, adding, progress, semantic, issu
                   >
                     {t.schedule.edit}
                   </button>
+                  <button
+                    className="btn small"
+                    onClick={() => void share(folder)}
+                    disabled={sharing !== null || folder.indexedCount === 0}
+                    title={t.pack.shareHelp}
+                  >
+                    {sharing === folder.id ? t.pack.sharing : t.pack.share}
+                  </button>
                   <button className="btn small quiet-danger" onClick={() => remove(folder)}>
                     {t.index.remove}
                   </button>
                 </div>
               </div>
+              {shared?.id === folder.id && (
+                <div className="notice ok" role="status">
+                  <CheckIcon size={14} />
+                  <span>{t.pack.shared(formatCount(shared.files))}</span>
+                </div>
+              )}
               {folder.missing && (
                 <div className="notice bad">
                   <WarnIcon size={14} />
@@ -302,7 +347,11 @@ export function FoldersView({ backend, folders, adding, progress, semantic, issu
         {adding
           .filter((path) => !folders.some((f) => f.path === path))
           .map((path) => (
-            <PendingRow key={`adding:${path}`} path={path} label={t.folders.adding} />
+            <PendingRow
+              key={`adding:${path}`}
+              path={path}
+              label={importing.includes(path) ? t.pack.importing : t.folders.adding}
+            />
           ))}
       </section>
     </div>

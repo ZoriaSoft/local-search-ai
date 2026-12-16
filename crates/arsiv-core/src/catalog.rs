@@ -4,12 +4,13 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::model::{FileKind, PageText, TextSource};
 use crate::schedule::FolderSchedule;
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, Serialize)]
@@ -152,19 +153,79 @@ const MIGRATIONS: &[&str] = &[
     // watched live); `schedule_last` the Unix time a timed run last started.
     "ALTER TABLE folders ADD COLUMN schedule TEXT;
      ALTER TABLE folders ADD COLUMN schedule_last INTEGER NOT NULL DEFAULT 0;",
+    // 14: document properties for field search (`yazar:`, `konu:`).
+    // `meta_read` = 0 for files catalogued before this build or imported
+    // from a pack: their properties are read once on the next index rebuild.
+    "ALTER TABLE files ADD COLUMN author TEXT;
+     ALTER TABLE files ADD COLUMN title TEXT;
+     ALTER TABLE files ADD COLUMN meta_read INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Bump when extraction learns to read files it used to fail on; every
 /// failure recorded by an older generation is retried on the next scan.
 pub const EXTRACT_VERSION: i64 = 2;
 
+/// Which passing condition an error is, if any: `"in_use"` (the file is
+/// open elsewhere with a lock) or `"network"` (the share or the connection
+/// dropped). Read from the OS error code, never from the message: Windows
+/// words it in the PC's own language.
+pub fn transient_code(code: i32) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        match code {
+            32 | 33 => Some("in_use"),
+            // BAD_NETPATH, NETWORK_BUSY, DEV_NOT_EXIST, UNEXP_NET_ERR,
+            // NETNAME_DELETED, BAD_NET_NAME, REM_NOT_LIST, SEM_TIMEOUT,
+            // CLOUD_FILE_PROVIDER_NOT_RUNNING, NO_NETWORK,
+            // NETWORK_UNREACHABLE, HOST_UNREACHABLE, CONNECTION_ABORTED,
+            // NOT_CONNECTED.
+            51 | 53 | 54 | 55 | 59 | 64 | 67 | 121 | 362 | 1222 | 1231 | 1232 | 1236 | 2250 => Some("network"),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match code {
+            // EBUSY / ETXTBSY
+            16 | 26 => Some("in_use"),
+            // ENETDOWN, ENETUNREACH, ENETRESET, ECONNABORTED, ECONNRESET,
+            // ETIMEDOUT, EHOSTDOWN, EHOSTUNREACH, ESTALE, EREMOTEIO
+            100..=104 | 110 | 112 | 113 | 116 | 121 => Some("network"),
+            _ => None,
+        }
+    }
+}
+
+fn access_denied_code(code: i32) -> bool {
+    // ACCESS_DENIED, NETWORK_ACCESS_DENIED / EPERM, EACCES
+    if cfg!(windows) { matches!(code, 5 | 65) } else { matches!(code, 1 | 13) }
+}
+
+/// The OS error code in an error's text: Rust prints every OS error as
+/// "… (os error N)", whatever language the message itself is in.
+fn os_error_code(error: &str) -> Option<i32> {
+    let (_, rest) = error.rsplit_once("os error ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// A failure that may be gone on the next try (see `transient_code`): it is
+/// read again on the next scan instead of waiting for the file to change.
+pub fn is_transient_failure(error: &str) -> bool {
+    os_error_code(error).and_then(transient_code).is_some()
+}
+
 /// Why a file could not be read, as a stable code the UI explains in
 /// Turkish (the raw error stays available as detail).
 pub fn failure_reason(error: &str) -> &'static str {
     let e = error.to_lowercase();
+    let code = os_error_code(&e);
+    if let Some(reason) = code.and_then(transient_code) {
+        return reason;
+    }
     if e.contains("password") || e.contains("encrypt") || e.contains("parola") {
         "encrypted"
-    } else if e.contains("os error 5") || e.contains("access is denied") || e.contains("permission denied") || e.contains("os error 32") {
+    } else if code.is_some_and(access_denied_code) || e.contains("access is denied") || e.contains("permission denied") {
         "access_denied"
     } else if e.contains("too large") || e.contains("budget") || e.contains("input limit") || e.contains("-member limit") {
         "too_large"
@@ -178,6 +239,9 @@ pub fn failure_reason(error: &str) -> &'static str {
         || e.contains("cannot decode image")
         || e.contains("invalid zip")
         || e.contains("no word/document.xml")
+        || e.contains("not a valid zip archive")
+        || e.contains("not a readable 7z archive")
+        || e.contains("not a readable outlook data file")
     {
         "damaged"
     } else if e.contains("unsupported") {
@@ -191,6 +255,32 @@ pub fn failure_reason(error: &str) -> &'static str {
 
 pub struct Catalog {
     db: Connection,
+    /// File names folded for `files_named`, kept until the catalog changes:
+    /// reading and folding every row took ~160 ms per search at 100k files.
+    names: RefCell<Option<NameCache>>,
+}
+
+struct NameCache {
+    /// `total_changes()` of this connection and `PRAGMA data_version`
+    /// (changes by any other connection) when the names were read.
+    stamp: (i64, i64),
+    files: Vec<NamedFile>,
+}
+
+struct NamedFile {
+    path: String,
+    folded: String,
+    kind: FileKind,
+    modified: i64,
+}
+
+/// A file name as `files_named` compares it: lower case, Turkish letters
+/// folded to ASCII, apostrophes dropped.
+fn folded_file_name(path: &str) -> String {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let mut folded = crate::turkish::ascii_fold(&crate::turkish::turkish_lower(name));
+    folded.retain(|ch| ch != '\'' && ch != '’');
+    folded
 }
 
 impl Catalog {
@@ -218,7 +308,7 @@ impl Catalog {
                size INTEGER NOT NULL, modified INTEGER NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL);",
         )?;
         migrate(&mut db)?;
-        Ok(Self { db })
+        Ok(Self { db, names: RefCell::new(None) })
     }
 
     #[cfg(test)]
@@ -453,15 +543,17 @@ impl Catalog {
                 |r| r.get(0),
             )
             .optional()?;
-        let failed: Option<i64> = self
+        // A failure stands until the file changes — unless it was the
+        // network or a lock, which the next scan simply tries again.
+        let failed: Option<String> = self
             .db
             .query_row(
-                "SELECT 1 FROM failures WHERE path=?1 AND size=?2 AND modified=?3 AND modified_subsec=?4 AND version=?5",
+                "SELECT error FROM failures WHERE path=?1 AND size=?2 AND modified=?3 AND modified_subsec=?4 AND version=?5",
                 params![path, size, modified, modified_subsec, EXTRACT_VERSION],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(indexed.is_some() || failed.is_some())
+        Ok(indexed.is_some() || failed.is_some_and(|error| !is_transient_failure(&error)))
     }
 
     /// A legacy row may have whole-second mtime only. It can acquire the
@@ -601,11 +693,21 @@ impl Catalog {
 
     /// Every file's stored chunks (VectorIndex warm-up after open).
     pub fn all_chunks(&self) -> Result<Vec<(String, FileKind, i64, usize, Vec<f32>)>> {
+        self.chunks_where(None)
+    }
+
+    /// One folder's stored chunks (VectorIndex after an index pack import).
+    pub fn folder_chunks(&self, folder_id: i64) -> Result<Vec<(String, FileKind, i64, usize, Vec<f32>)>> {
+        self.chunks_where(Some(folder_id))
+    }
+
+    fn chunks_where(&self, folder_id: Option<i64>) -> Result<Vec<(String, FileKind, i64, usize, Vec<f32>)>> {
         let mut statement = self.db.prepare(
             "SELECT c.path, f.kind, f.modified, c.page, c.vector
-               FROM chunks c JOIN files f ON f.path = c.path ORDER BY c.path, c.idx",
+               FROM chunks c JOIN files f ON f.path = c.path
+              WHERE ?1 IS NULL OR f.folder_id=?1 ORDER BY c.path, c.idx",
         )?;
-        let rows = statement.query_map([], |r| {
+        let rows = statement.query_map([folder_id], |r| {
             let kind: String = r.get(1)?;
             let blob: Vec<u8> = r.get(4)?;
             let vector: Vec<f32> = blob
@@ -719,29 +821,143 @@ impl Catalog {
 
     /// Indexed files whose file name contains every folded query word, with
     /// their kind and modification time, for file-name search.
+    /// Size and modification time of every file, for sorting results.
+    pub fn sort_keys(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let mut statement = self.db.prepare_cached("SELECT path, size, modified FROM files")?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn files_named(&self, words: &[String]) -> Result<Vec<(String, FileKind, i64)>> {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let mut statement = self.db.prepare_cached("SELECT path, kind, modified FROM files")?;
-        let mut out = Vec::new();
-        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
-        for row in rows {
-            let (path, kind, modified) = row?;
-            let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-            let mut folded = crate::turkish::ascii_fold(&crate::turkish::turkish_lower(name));
-            folded.retain(|ch| ch != '\'' && ch != '’');
-            if words.iter().all(|w| folded.contains(w.as_str())) {
-                out.push((path, FileKind::parse(&kind).unwrap_or(FileKind::Pdf), modified));
-            }
+        let stamp = (
+            self.db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?,
+            self.db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?,
+        );
+        let mut cache = self.names.borrow_mut();
+        if cache.as_ref().is_none_or(|cached| cached.stamp != stamp) {
+            let mut statement = self.db.prepare_cached("SELECT path, kind, modified FROM files")?;
+            let files = statement
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+                .map(|row| {
+                    row.map(|(path, kind, modified)| NamedFile {
+                        folded: folded_file_name(&path),
+                        kind: FileKind::parse(&kind).unwrap_or(FileKind::Pdf),
+                        path,
+                        modified,
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            *cache = Some(NameCache { stamp, files });
         }
-        Ok(out)
+        let files = cache.as_ref().map(|cached| cached.files.as_slice()).unwrap_or_default();
+        Ok(files
+            .iter()
+            .filter(|file| words.iter().all(|w| file.folded.contains(w.as_str())))
+            .map(|file| (file.path.clone(), file.kind, file.modified))
+            .collect())
     }
 
     pub fn forget(&self, path: &str) -> Result<()> {
         self.db.execute("DELETE FROM files WHERE path=?1", [path])?;
         self.db.execute("DELETE FROM failures WHERE path=?1", [path])?;
         Ok(())
+    }
+
+    /// Imports an index pack's records (see `pack.rs`) under `folder_id`,
+    /// re-rooted at the folder's own path on this computer. Only `kinds`
+    /// are taken. Chunk vectors come along only when `keep_vectors` (the
+    /// pack's embedding identity is this build's); otherwise the files wait
+    /// for the embedding backfill. Failures written by another extractor
+    /// generation are left out, so the scan retries them. The scan that
+    /// follows reads only files whose size or time differ from the pack's.
+    /// Returns how many searchable files were imported.
+    pub fn import_pack(&mut self, folder_id: i64, pack: &Path, kinds: &[FileKind], keep_vectors: bool) -> Result<i64> {
+        let root = self.folder_path(folder_id)?.ok_or_else(|| anyhow!("folder vanished"))?;
+        self.db.execute("ATTACH DATABASE ?1 AS pack", [pack.to_string_lossy()])?;
+        let result = self.import_pack_rows(folder_id, &root, kinds, keep_vectors);
+        let detached = self.db.execute("DETACH DATABASE pack", []);
+        let imported = result?;
+        detached?;
+        Ok(imported)
+    }
+
+    fn import_pack_rows(&mut self, folder_id: i64, root: &str, kinds: &[FileKind], keep_vectors: bool) -> Result<i64> {
+        let prefix = crate::pack::folder_prefix(root);
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let kinds = crate::pack::kind_list(kinds);
+        // `x.rel` uses `/`; keys here use this platform's separator, exactly
+        // as a scan of the folder would spell them.
+        let path = "(?1 || replace(x.rel, '/', ?2))";
+        let tx = self.db.transaction()?;
+        let imported = tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
+                    low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec)
+                 SELECT {path}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
+                        x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
+                        x.ocr_lang, x.modified_subsec
+                   FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
+            ),
+            params![prefix, sep, folder_id, kinds, keep_vectors],
+        )? as i64;
+        // Rows of files that went in above (same folder), nothing else.
+        let owned = format!("EXISTS (SELECT 1 FROM main.files m WHERE m.path={path} AND m.folder_id=?3)");
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO main.pages(path, idx, text, source, confidence, error, chars)
+                 SELECT {path}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text))
+                   FROM pack.pages x WHERE {owned}"
+            ),
+            params![prefix, sep, folder_id],
+        )?;
+        if keep_vectors {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.chunks(path, idx, page, vector)
+                     SELECT {path}, x.idx, x.page, x.vector FROM pack.chunks x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        }
+        {
+            let mut select = tx.prepare(&format!(
+                "SELECT {path}, x.size, x.modified, x.modified_subsec, x.error, x.at
+                   FROM pack.failures x
+                  WHERE x.version=?3 AND NOT EXISTS (SELECT 1 FROM main.files m WHERE m.path={path})"
+            ))?;
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO main.failures(path, folder_id, size, modified, modified_subsec, error, at, version)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            let mut rows = select.query(params![prefix, sep, EXTRACT_VERSION])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let selected = FileKind::from_path(Path::new(&key)).is_some_and(|k| kinds.contains(&format!(",{},", k.as_str())));
+                if selected {
+                    insert.execute(params![
+                        key,
+                        folder_id,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        EXTRACT_VERSION,
+                    ])?;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE folders SET file_count=(SELECT COUNT(*) FROM files WHERE folder_id=?1)
+                                         + (SELECT COUNT(*) FROM failures WHERE folder_id=?1)
+              WHERE id=?1",
+            [folder_id],
+        )?;
+        tx.commit()?;
+        Ok(imported)
     }
 
     /// Unreadable files, then partially read files (first failing page's
@@ -799,6 +1015,28 @@ impl Catalog {
                 },
             )
             .optional()?)
+    }
+
+    /// Records the author and title a file states about itself. `store`
+    /// rewrites the row, so this follows every `store`.
+    pub fn set_meta(&self, path: &str, meta: &crate::model::DocMeta) -> Result<()> {
+        self.db.execute(
+            "UPDATE files SET author=?2, title=?3, meta_read=1 WHERE path=?1",
+            params![path, meta.author, meta.title],
+        )?;
+        Ok(())
+    }
+
+    /// The stored properties, or `None` when they were never read.
+    pub fn meta(&self, path: &str) -> Result<Option<crate::model::DocMeta>> {
+        Ok(self
+            .db
+            .query_row("SELECT author, title, meta_read FROM files WHERE path=?1", [path], |r| {
+                let read: i64 = r.get(2)?;
+                Ok((read != 0).then(|| crate::model::DocMeta { author: r.get(0).ok().flatten(), title: r.get(1).ok().flatten() }))
+            })
+            .optional()?
+            .flatten())
     }
 
     pub fn pages(&self, path: &str) -> Result<Vec<PageText>> {
@@ -1071,6 +1309,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_name_matches_follow_every_catalog_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("c.db")).unwrap();
+        let folder = catalog.add_folder(r"C:\Arşiv").unwrap();
+        let record = |name: &str| FileRecord {
+            path: format!(r"C:\Arşiv\{name}"),
+            folder_id: folder,
+            kind: FileKind::Text,
+            size: 1,
+            modified: 1,
+            modified_subsec: Some(0),
+            page_count: 1,
+            ocr_pages: 0,
+            low_confidence_pages: 0,
+            failed_pages: 0,
+            content_hash: None,
+            ocr_language: None,
+        };
+        let page = PageText { index: 0, text: "metin".into(), source: TextSource::Native, confidence: None, error: None };
+        let named = |catalog: &Catalog, words: &[&str]| {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let mut names: Vec<String> = catalog.files_named(&words).unwrap().into_iter().map(|(path, _, _)| path).collect();
+            names.sort();
+            names
+        };
+        catalog.store(&record("Kira Sözleşmesi 2024.txt"), std::slice::from_ref(&page), &[], None, true, 1).unwrap();
+        assert_eq!(named(&catalog, &["kira", "sozlesmesi"]), [r"C:\Arşiv\Kira Sözleşmesi 2024.txt"]);
+        catalog.store(&record("Ayşe'nin kira ekleri.txt"), std::slice::from_ref(&page), &[], None, true, 1).unwrap();
+        assert_eq!(named(&catalog, &["kira"]).len(), 2, "a new file is seen at once");
+        assert_eq!(named(&catalog, &["aysenin"]).len(), 1, "apostrophe dropped, letters folded");
+        catalog.forget(r"C:\Arşiv\Kira Sözleşmesi 2024.txt").unwrap();
+        assert_eq!(named(&catalog, &["kira"]), [r"C:\Arşiv\Ayşe'nin kira ekleri.txt"], "a removed file is gone at once");
+        assert!(named(&catalog, &[]).is_empty());
+
+        // A change written through another connection to the same file.
+        let other = Connection::open(dir.path().join("c.db")).unwrap();
+        other.execute("DELETE FROM files", []).unwrap();
+        assert!(named(&catalog, &["kira"]).is_empty(), "another connection's change is seen too");
+    }
+
+    #[test]
     fn duplicate_and_nested_folders_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::open(&dir.path().join("c.db")).unwrap();
@@ -1137,7 +1416,10 @@ mod tests {
                  DROP TABLE index_state;
                  DROP TABLE scan_errors;
                  ALTER TABLE folders DROP COLUMN schedule;
-                 ALTER TABLE folders DROP COLUMN schedule_last;",
+                 ALTER TABLE folders DROP COLUMN schedule_last;
+                 ALTER TABLE files DROP COLUMN author;
+                 ALTER TABLE files DROP COLUMN title;
+                 ALTER TABLE files DROP COLUMN meta_read;",
             )
             .unwrap();
         drop(catalog);
@@ -1259,6 +1541,25 @@ mod tests {
         drop(catalog);
         // Re-opening is a no-op.
         assert_eq!(Catalog::open(&path).unwrap().schema_version().unwrap(), MIGRATIONS.len());
+    }
+
+    #[test]
+    fn document_properties_are_unread_until_set_and_reset_by_a_new_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(&dir.path().join("c.db")).unwrap();
+        catalog.add_folder(r"C:\Arşiv").unwrap();
+        let pages = [PageText::new(0, "dilekçe".into(), TextSource::Native, None)];
+        let file = record(r"C:\Arşiv\a.pdf", 1, 0);
+        catalog.store(&file, &pages, &[], None, true, 1).unwrap();
+        assert_eq!(catalog.meta(&file.path).unwrap(), None, "never read");
+        let meta = crate::model::DocMeta::new(Some("Ayşe Yılmaz"), Some("Kira Sözleşmesi"));
+        catalog.set_meta(&file.path, &meta).unwrap();
+        assert_eq!(catalog.meta(&file.path).unwrap(), Some(meta));
+        catalog.set_meta(&file.path, &crate::model::DocMeta::default()).unwrap();
+        assert_eq!(catalog.meta(&file.path).unwrap(), Some(crate::model::DocMeta::default()), "read, and empty");
+        catalog.store(&file, &pages, &[], None, true, 2).unwrap();
+        assert_eq!(catalog.meta(&file.path).unwrap(), None, "a re-read file is read again");
+        assert_eq!(catalog.meta("nope").unwrap(), None);
     }
 
     #[test]
@@ -1407,7 +1708,7 @@ mod tests {
         assert!(catalog.set_folder_kinds(scans, &FileKind::ALL).unwrap());
         let stored: Option<String> =
             catalog.db.query_row("SELECT kinds FROM folders WHERE id=?1", [scans], |r| r.get(0)).unwrap();
-        assert_eq!(stored.as_deref(), Some("pdf,image,word,excel,presentation,official,email,text,log"), "logs opted in explicitly");
+        assert_eq!(stored.as_deref(), Some("pdf,image,word,excel,presentation,official,email,archive,text,log"), "logs opted in explicitly");
         assert_eq!(catalog.folder_kinds(scans).unwrap().unwrap(), FileKind::ALL);
         assert!(catalog.set_folder_kinds(scans, &[FileKind::Image, FileKind::Pdf]).unwrap());
         assert!(!catalog.set_folder_kinds(99, &[FileKind::Pdf]).unwrap());
@@ -1484,5 +1785,29 @@ mod tests {
         assert_eq!(failure_reason("No page could be read: Tesseract timed out after 120 s"), "timeout");
         assert_eq!(failure_reason("Tesseract exited with exit code: 1"), "ocr_failed");
         assert_eq!(failure_reason("something else"), "other");
+    }
+
+    /// The OS error number decides, not the (localized) words: a dropped
+    /// share used to read "os error 53" as "os error 5" (access denied).
+    #[cfg(windows)]
+    #[test]
+    fn os_error_codes_are_classified_on_windows() {
+        assert_eq!(failure_reason("Ağ yolu bulunamadı. (os error 53)"), "network");
+        assert_eq!(failure_reason("Belirtilen ağ adı artık kullanılamıyor. (os error 64)"), "network");
+        assert_eq!(failure_reason("İşlem, dosya başka bir işlem tarafından kullanıldığından dosyaya erişemiyor. (os error 32)"), "in_use");
+        assert_eq!(failure_reason("Erişim engellendi. (os error 5)"), "access_denied");
+        assert!(is_transient_failure("Cannot open x: (os error 1231)"));
+        assert!(!is_transient_failure("Erişim engellendi. (os error 5)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_error_codes_are_classified_on_unix() {
+        assert_eq!(failure_reason("Connection timed out (os error 110)"), "network");
+        assert_eq!(failure_reason("Device or resource busy (os error 16)"), "in_use");
+        assert_eq!(failure_reason("Permission denied (os error 13)"), "access_denied");
+        assert!(is_transient_failure("No route to host (os error 113)"));
+        assert!(!is_transient_failure("Permission denied (os error 13)"));
+        assert!(!is_transient_failure("Tesseract timed out after 120 s"));
     }
 }

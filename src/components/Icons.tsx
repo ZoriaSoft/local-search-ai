@@ -24,6 +24,33 @@ function Svg({ size = 16, className, children }: Props & { children: React.React
   );
 }
 
+export const DownloadIcon = (p: Props) => (
+  <Svg {...p}>
+    <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14" />
+  </Svg>
+);
+export const ClockIcon = (p: Props) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8" />
+    <path d="M12 7.5V12l3 2" />
+  </Svg>
+);
+/** Saved search; `filled` when the current search is saved. */
+export const StarIcon = ({ filled = false, size = 16, className }: Props & { filled?: boolean }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={filled ? "currentColor" : "none"}
+    stroke="currentColor"
+    strokeWidth={1.6}
+    strokeLinejoin="round"
+    aria-hidden="true"
+    className={className}
+  >
+    <path d="m12 4 2.4 5 5.4.7-4 3.8 1 5.4L12 16.3 7.2 18.9l1-5.4-4-3.8 5.4-.7z" />
+  </svg>
+);
 export const SearchIcon = (p: Props) => (
   <Svg {...p}>
     <circle cx="11" cy="11" r="6.5" />

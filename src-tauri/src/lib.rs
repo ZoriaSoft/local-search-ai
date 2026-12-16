@@ -9,10 +9,11 @@ use anyhow::Result;
 use arsiv_core::catalog::{FailureInfo, FolderInfo};
 use arsiv_core::embed::EmbedConfig;
 use arsiv_core::engine::{
-    DocumentView, Engine, EngineError, EnginePaths, IndexProgress, OcrLanguageInfo, PageImage, SearchRequest,
+    DocumentView, Engine, EngineError, EnginePaths, IndexProgress, OcrLanguageInfo, PageImage, PageMatches, SearchRequest, SearchSort,
     SearchResponse,
 };
 use arsiv_core::model::FileKind;
+use arsiv_core::pack::PackInfo;
 use arsiv_core::schedule::FolderSchedule;
 use arsiv_core::ocr::OcrConfig;
 use serde::Serialize;
@@ -127,8 +128,15 @@ fn parse_kinds(kinds: &[String]) -> Result<Vec<FileKind>, ApiError> {
         .collect()
 }
 
+/// Adds a folder; with `pack` (an index pack made for this folder on any
+/// computer) its stored text is taken over and only changes are read.
 #[tauri::command]
-async fn add_folder(path: String, kinds: Option<Vec<String>>, state: State<'_, AppState>) -> Result<FolderInfo, ApiError> {
+async fn add_folder(
+    path: String,
+    kinds: Option<Vec<String>>,
+    pack: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<FolderInfo, ApiError> {
     // A `\\?\`-prefixed folder would become every file's catalog key and
     // reach Tesseract, which cannot open such paths (see `resource_dir`).
     let path = dunce::simplified(Path::new(&path)).to_string_lossy().into_owned();
@@ -136,7 +144,30 @@ async fn add_folder(path: String, kinds: Option<Vec<String>>, state: State<'_, A
         return Err(ApiError { code: "folder_missing".into(), message: path });
     }
     let kinds = kinds.as_deref().map(parse_kinds).transpose()?;
-    blocking(&state, move |engine| engine.add_folder(&path, kinds.as_deref())).await
+    blocking(&state, move |engine| match pack {
+        Some(pack) => engine.add_folder_from_pack(&path, kinds.as_deref(), Path::new(&pack)),
+        None => engine.add_folder(&path, kinds.as_deref()),
+    })
+    .await
+}
+
+/// Saves a folder's index pack to `path` (chosen in a save dialog).
+#[tauri::command]
+async fn export_folder_pack(id: i64, path: String, state: State<'_, AppState>) -> Result<PackInfo, ApiError> {
+    let version = state.version;
+    blocking(&state, move |engine| engine.export_folder_pack(id, Path::new(&path), version)).await
+}
+
+/// What a chosen pack file holds (`pack_invalid` / `pack_unsupported`).
+#[tauri::command]
+async fn pack_info(path: String, state: State<'_, AppState>) -> Result<PackInfo, ApiError> {
+    blocking(&state, move |engine| engine.pack_info(Path::new(&path))).await
+}
+
+/// The pack saved inside a folder under its standard name, if any.
+#[tauri::command]
+async fn find_folder_pack(path: String, state: State<'_, AppState>) -> Result<Option<PackInfo>, ApiError> {
+    blocking(&state, move |engine| Ok(engine.find_folder_pack(Path::new(&path)))).await
 }
 
 #[tauri::command]
@@ -216,10 +247,36 @@ async fn search(request: SearchRequestInput, state: State<'_, AppState>) -> Resu
         modified_before: request.modified_before,
         min_size: request.min_size,
         max_size: request.max_size,
+        sort: request.sort.as_deref().and_then(SearchSort::parse).unwrap_or_default(),
         limit: request.limit,
         offset: request.offset,
     };
     blocking(&state, move |engine| engine.search(&request)).await
+}
+
+/// "Dışa aktar": every result of the search (in the chosen order) to an
+/// Excel or CSV file the user picked. Returns the number of rows written.
+#[tauri::command]
+async fn export_results(
+    request: SearchRequestInput,
+    format: String,
+    path: String,
+    labels: arsiv_core::export::ExportLabels,
+    state: State<'_, AppState>,
+) -> Result<usize, ApiError> {
+    let format = arsiv_core::export::ExportFormat::parse(&format).unwrap_or(arsiv_core::export::ExportFormat::Xlsx);
+    let request = SearchRequest {
+        query: request.query,
+        kinds: request.kinds.into_iter().filter_map(|k| FileKind::parse(&k)).collect(),
+        modified_after: request.modified_after,
+        modified_before: request.modified_before,
+        min_size: request.min_size,
+        max_size: request.max_size,
+        sort: request.sort.as_deref().and_then(SearchSort::parse).unwrap_or_default(),
+        limit: request.limit,
+        offset: 0,
+    };
+    blocking(&state, move |engine| engine.export_results(&request, format, &labels, std::path::Path::new(&path))).await
 }
 
 #[derive(serde::Deserialize)]
@@ -235,6 +292,8 @@ struct SearchRequestInput {
     min_size: Option<i64>,
     #[serde(default)]
     max_size: Option<i64>,
+    #[serde(default)]
+    sort: Option<String>,
 }
 
 #[tauri::command]
@@ -245,6 +304,24 @@ async fn get_document(path: String, query: String, state: State<'_, AppState>) -
 #[tauri::command]
 async fn get_page_image(path: String, page: usize, width: u32, state: State<'_, AppState>) -> Result<PageImage, ApiError> {
     blocking(&state, move |engine| engine.page_image(&path, page, width)).await
+}
+
+/// Boxes of the words that match `query` on a scanned page (fractions of
+/// the page image), for the marks drawn over the "Sayfa" view.
+#[tauri::command]
+async fn get_page_matches(path: String, page: usize, query: String, state: State<'_, AppState>) -> Result<PageMatches, ApiError> {
+    blocking(&state, move |engine| engine.page_matches(&path, page, &query)).await
+}
+
+/// Opens the file inside an archive that `page` of its preview comes from,
+/// from a read-only copy, in the file's default program.
+#[tauri::command]
+async fn open_archive_member(path: String, page: usize, state: State<'_, AppState>, app: AppHandle) -> Result<(), ApiError> {
+    use tauri_plugin_opener::OpenerExt;
+    let copy = blocking(&state, move |engine| engine.extract_archive_member(&path, page)).await?;
+    app.opener()
+        .open_path(copy.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| ApiError { code: "internal".into(), message: e.to_string() })
 }
 
 #[derive(Serialize, Default)]
@@ -475,6 +552,9 @@ pub fn run() {
             app_info,
             list_folders,
             add_folder,
+            export_folder_pack,
+            pack_info,
+            find_folder_pack,
             set_folder_kinds,
             set_folder_schedule,
             cancel_indexing,
@@ -487,8 +567,11 @@ pub fn run() {
             list_failures,
             retry_failures,
             search,
+            export_results,
             get_document,
             get_page_image,
+            get_page_matches,
+            open_archive_member,
             check_update,
             install_update,
             open_path,

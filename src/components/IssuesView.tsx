@@ -18,7 +18,7 @@ interface Props {
 }
 
 const ORDER: FailureReason[] = [
-  "damaged", "encrypted", "access_denied", "ocr_failed", "timeout", "too_large", "engine_missing", "unsupported", "other",
+  "network", "in_use", "damaged", "encrypted", "access_denied", "ocr_failed", "timeout", "too_large", "engine_missing", "unsupported", "other",
 ];
 
 function split(path: string): { name: string; folder: string } {

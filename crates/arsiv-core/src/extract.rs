@@ -4,7 +4,7 @@
 //! page is rendered at 300 DPI and OCR'd (handles scanned and mixed PDFs).
 //! Images: OCR. DOCX: document/headers/footers XML. XLSX: every sheet's cells.
 //! RTF, HTML, ODT/ODS/ODP, PPTX, XLS, DOC/PPT (97-2003), UDF, EYP, EML and
-//! Outlook MSG: see `formats.rs`.
+//! Outlook MSG: see `formats.rs`. ZIP, 7z and RAR archives: `archives.rs`.
 
 use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -19,11 +19,12 @@ use pdfium_render::prelude::*;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use crate::model::{ExtractedDocument, FileKind, PageText, TextSource};
+use crate::model::{DocMeta, ExtractedDocument, FileKind, PageText, TextSource, WordBox};
 use crate::ocr::{is_cancelled, Cancelled, OcrConfig};
 
 #[path = "formats.rs"]
 mod formats;
+pub(crate) use formats::{extract_member as extract_archive_member, member_for_page as archive_member_for_page};
 
 /// A page needs OCR when its text layer has fewer word characters than this.
 const MIN_TEXT_LAYER_CHARS: usize = 20;
@@ -31,6 +32,16 @@ const MIN_TEXT_LAYER_CHARS: usize = 20;
 const RENDER_DPI: f32 = 300.0;
 /// Upper bound on rendered page edge (pixels) to cap memory on huge pages.
 const MAX_RENDER_EDGE: i32 = 7000;
+
+/// Held while a PDF document is open. pdfium-render serializes every
+/// pdfium call, but pdfium still breaks when documents are open on several
+/// threads at once: in a 100k-file scan (8 threads) every PDF failed with
+/// "Cannot open PDF: FormatError" after about 9-20 thousand loads, until
+/// the program restarted, and loading from memory failed the same way. With
+/// one document open at a time, 50,870 loads across 8 threads had no
+/// failure. OCR of rendered pages runs after the document is closed, so
+/// scanned PDFs still OCR in parallel.
+static PDF_DOCUMENT: Mutex<()> = parking_lot::const_mutex(());
 /// Plain-text files above this are reported as failures rather than loaded
 /// whole into one preview page (logs and data dumps, not documents).
 pub const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -86,6 +97,15 @@ impl OcrBudget {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// A slot if one is free now.
+    pub fn try_acquire(&self) -> Option<OcrSlot<'_>> {
+        let mut free = self.free.lock();
+        (*free > 0).then(|| {
+            *free -= 1;
+            OcrSlot(self)
+        })
     }
 
     pub fn acquire(&self) -> OcrSlot<'_> {
@@ -218,7 +238,8 @@ impl Extractor {
         if std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
             return Ok(ExtractedDocument::new(kind, vec![PageText::new(0, String::new(), TextSource::Native, None)]));
         }
-        let pages = self.read_pages(kind, path, &ocr, cancel, false)?;
+        let mut meta = DocMeta::default();
+        let pages = self.read_pages(kind, path, &ocr, cancel, false, &mut meta)?;
         if let Some(first) = pages.iter().find_map(|p| p.error.as_deref()) {
             if pages.iter().all(PageText::is_failed) {
                 bail!("No page could be read: {first}");
@@ -228,15 +249,45 @@ impl Extractor {
         if document.ocr_pages() > 0 {
             document.ocr_language = Some(ocr.config.language.clone());
         }
+        // A PDF's properties come from the document already open for its
+        // text; Office files read one small XML entry.
+        document.meta = if kind == FileKind::Pdf { meta } else { self.read_meta(kind, path) };
         Ok(document)
+    }
+
+    /// The author and title a file records about itself (PDF document
+    /// information, Office and OpenDocument core properties). Best effort:
+    /// a file without them, or one they cannot be read from, has none.
+    pub fn read_meta(&self, kind: FileKind, path: &Path) -> DocMeta {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match (kind, ext.as_str()) {
+            (FileKind::Pdf, _) => {
+                let Some(pdfium) = self.pdfium.as_ref() else { return DocMeta::default() };
+                let _open = PDF_DOCUMENT.lock();
+                let Ok(document) = pdfium.load_pdf_from_file(path, None) else { return DocMeta::default() };
+                pdf_meta(&document)
+            }
+            (_, "docx" | "xlsx" | "xlsm" | "pptx") => zip_properties(path, "docProps/core.xml"),
+            (_, "odt" | "ods" | "odp") => zip_properties(path, "meta.xml"),
+            _ => DocMeta::default(),
+        }
     }
 
     /// The pages of one file by its kind and extension. `carried`: the file
     /// came out of a container (EYP, e-mail), which is never opened again.
-    fn read_pages(&self, kind: FileKind, path: &Path, ocr: &OcrSetup, cancel: &AtomicBool, carried: bool) -> Result<Vec<PageText>> {
+    /// `meta` receives a PDF's document properties (other kinds leave it).
+    fn read_pages(
+        &self,
+        kind: FileKind,
+        path: &Path,
+        ocr: &OcrSetup,
+        cancel: &AtomicBool,
+        carried: bool,
+        meta: &mut DocMeta,
+    ) -> Result<Vec<PageText>> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         Ok(match kind {
-            FileKind::Pdf => self.pdf(path, ocr, cancel)?,
+            FileKind::Pdf => self.pdf(path, ocr, cancel, meta)?,
             FileKind::Image => {
                 let _slot = self.budget.acquire();
                 vec![self.ocr_image_file(path, ocr, cancel)?]
@@ -259,11 +310,14 @@ impl Extractor {
             FileKind::Text if ext == "html" || ext == "htm" => formats::html(path, cancel)?,
             FileKind::Text | FileKind::Log => txt(path)?,
             FileKind::Email if carried => bail!("An e-mail inside a package is not opened"),
+            FileKind::Email if ext == "pst" => self.mailbox(path, ocr, cancel)?,
             FileKind::Email if ext == "msg" => self.msg(path, ocr, cancel)?,
             FileKind::Email => self.eml(path, ocr, cancel)?,
             FileKind::Official if ext == "eyp" && carried => bail!("A package inside a package is not opened"),
             FileKind::Official if ext == "eyp" => self.eyp(path, ocr, cancel)?,
             FileKind::Official => formats::udf(path, cancel)?,
+            FileKind::Archive if carried => bail!("An archive inside a package is not opened"),
+            FileKind::Archive => self.archive(path, ocr, cancel)?,
         })
     }
 
@@ -303,39 +357,67 @@ impl Extractor {
     /// before rendering, which also bounds how many rendered pages wait.
     /// On cancellation no further page starts, running OCR is killed and the
     /// whole document fails with `Cancelled` — never a half-read document.
-    fn pdf(&self, path: &Path, ocr: &OcrSetup, cancel: &AtomicBool) -> Result<Vec<PageText>> {
+    fn pdf(&self, path: &Path, ocr: &OcrSetup, cancel: &AtomicBool, meta: &mut DocMeta) -> Result<Vec<PageText>> {
         let pdfium = self.pdfium.as_ref().ok_or_else(|| {
             anyhow!("PDF support unavailable: {}", self.pdfium_error.as_deref().unwrap_or("?"))
         })?;
-        let document = pdfium
-            .load_pdf_from_file(path, None)
-            .map_err(|e| anyhow!("Cannot open PDF: {e}"))?;
+        // The open document and its lock travel together; the tuple drops
+        // the document first.
+        let guard = PDF_DOCUMENT.lock();
+        let document = pdfium.load_pdf_from_file(path, None).map_err(|error| anyhow!("Cannot open PDF: {error}"))?;
+        *meta = pdf_meta(&document);
+        let page_count = usize::try_from(document.pages().len()).unwrap_or(0);
+        let mut held = Some((document, guard));
+        enum Step<'s> {
+            Done(PageText),
+            Ocr(OcrSlot<'s>, PathBuf, Option<u8>),
+            Wait,
+        }
         std::thread::scope(|scope| {
             let mut pages: Vec<Option<PageText>> = Vec::new();
             let mut running = Vec::new();
             let mut cancelled = false;
-            for (index, page) in document.pages().iter().enumerate() {
+            let mut waited: Option<OcrSlot<'_>> = None;
+            let mut index = 0;
+            while index < page_count {
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
                     break;
                 }
-                let text = page.text().map(|t| t.all()).unwrap_or_default();
-                if has_text_layer(&text) {
-                    pages.push(Some(PageText::new(index, text, TextSource::TextLayer, None)));
-                    continue;
+                if held.is_none() {
+                    let guard = PDF_DOCUMENT.lock();
+                    match pdfium.load_pdf_from_file(path, None) {
+                        Ok(document) => held = Some((document, guard)),
+                        Err(error) => {
+                            pages.extend((index..page_count).map(|rest| Some(PageText::failed(rest, format!("Cannot open PDF: {error}")))));
+                            break;
+                        }
+                    }
                 }
-                if let Err(error) = self.ocr_config(ocr) {
-                    pages.push(Some(PageText::failed(index, format!("{error:#}"))));
-                    continue;
-                }
-                let slot = self.budget.acquire();
-                // Waiting for a slot can outlast a cancel request.
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-                match self.render_to_scratch(&page, index) {
-                    Ok((file, psm)) => {
+                let step = {
+                    let (document, _) = held.as_ref().expect("opened above");
+                    match document.pages().get(index as _) {
+                        Err(error) => Step::Done(PageText::failed(index, format!("Page {} unavailable: {error}", index + 1))),
+                        Ok(page) => {
+                            let text = page.text().map(|t| t.all()).unwrap_or_default();
+                            if has_text_layer(&text) {
+                                Step::Done(PageText::new(index, text, TextSource::TextLayer, None))
+                            } else if let Err(error) = self.ocr_config(ocr) {
+                                Step::Done(PageText::failed(index, format!("{error:#}")))
+                            } else if let Some(slot) = waited.take().or_else(|| self.budget.try_acquire()) {
+                                match self.render_to_scratch(&page, index) {
+                                    Ok((file, psm)) => Step::Ocr(slot, file, psm),
+                                    Err(error) => Step::Done(PageText::failed(index, format!("{error:#}"))),
+                                }
+                            } else {
+                                Step::Wait
+                            }
+                        }
+                    }
+                };
+                match step {
+                    Step::Done(page) => pages.push(Some(page)),
+                    Step::Ocr(slot, file, psm) => {
                         pages.push(None);
                         running.push((
                             index,
@@ -347,9 +429,22 @@ impl Extractor {
                             }),
                         ));
                     }
-                    Err(error) => pages.push(Some(PageText::failed(index, format!("{error:#}")))),
+                    Step::Wait => {
+                        // Every OCR slot is busy (a long scan waits here for
+                        // minutes): close the document meanwhile so other
+                        // PDFs and previews are not held up, then reopen it
+                        // at this page. The cancel check above runs first.
+                        held = None;
+                        waited = Some(self.budget.acquire());
+                        continue;
+                    }
                 }
+                index += 1;
             }
+            drop(waited);
+            // Every page is rendered: the next PDF may open while this
+            // one's pages are still in OCR.
+            drop(held);
             for (index, handle) in running {
                 let page = match handle.join() {
                     Ok(Ok(page)) => page,
@@ -387,6 +482,51 @@ impl Extractor {
 }
 
 impl Extractor {
+    /// Where each word of a scanned page sits, for marking matches on the
+    /// preview image. The page is rendered and read by Tesseract again, the
+    /// way the scan read it, so the words are the stored text's words. A PDF
+    /// page with a text layer has none (its text tab marks the matches).
+    pub fn page_words(&self, path: &Path, kind: FileKind, page: usize) -> Result<Vec<WordBox>> {
+        let setup = self.ocr_setup();
+        let ocr = self.ocr_config(&setup)?;
+        let (image, psm) = match kind {
+            FileKind::Pdf => {
+                let pdfium = self.pdfium.as_ref().ok_or_else(|| {
+                    anyhow!("PDF support unavailable: {}", self.pdfium_error.as_deref().unwrap_or("?"))
+                })?;
+                let _open = PDF_DOCUMENT.lock();
+                let document = pdfium.load_pdf_from_file(path, None).map_err(|e| anyhow!("Cannot open PDF: {e}"))?;
+                let index = i32::try_from(page).map_err(|_| anyhow!("Page {page} out of range"))?;
+                let pdf_page = document.pages().get(index).map_err(|e| anyhow!("Page {} unavailable: {e}", page + 1))?;
+                if has_text_layer(&pdf_page.text().map(|t| t.all()).unwrap_or_default()) {
+                    return Ok(Vec::new());
+                }
+                prepare_for_ocr(render_page(&pdf_page, page)?, self.deskew)
+            }
+            FileKind::Image if page == 0 => prepare_for_ocr(open_upright(path)?.0.into_luma8(), self.deskew),
+            _ => bail!("No page image for {} files", kind.as_str()),
+        };
+        let file = self.save_scratch(&image)?;
+        let output = ocr.recognize_with_psm(&file, psm);
+        let _ = std::fs::remove_file(&file);
+        let output = output?;
+        let (width, height) = match output.size {
+            (w, h) if w > 0 && h > 0 => (w as f32, h as f32),
+            _ => (image.width().max(1) as f32, image.height().max(1) as f32),
+        };
+        Ok(output
+            .words
+            .into_iter()
+            .map(|word| WordBox {
+                x: word.left as f32 / width,
+                y: word.top as f32 / height,
+                w: word.width as f32 / width,
+                h: word.height as f32 / height,
+                text: word.text,
+            })
+            .collect())
+    }
+
     /// A page as the user sees it (colour, `width` px wide) for the preview:
     /// pdfium render for PDFs, the image itself (scaled down) for images.
     pub fn page_image(&self, path: &Path, kind: FileKind, page: usize, width: u32) -> Result<RgbImage> {
@@ -395,6 +535,7 @@ impl Extractor {
                 let pdfium = self.pdfium.as_ref().ok_or_else(|| {
                     anyhow!("PDF support unavailable: {}", self.pdfium_error.as_deref().unwrap_or("?"))
                 })?;
+                let _open = PDF_DOCUMENT.lock();
                 let document = pdfium
                     .load_pdf_from_file(path, None)
                     .map_err(|e| anyhow!("Cannot open PDF: {e}"))?;
@@ -428,7 +569,8 @@ impl Extractor {
             | FileKind::Text
             | FileKind::Log
             | FileKind::Email
-            | FileKind::Official => bail!("No page image for {} files", kind.as_str()),
+            | FileKind::Official
+            | FileKind::Archive => bail!("No page image for {} files", kind.as_str()),
         }
     }
 }
@@ -456,6 +598,7 @@ impl Extractor {
             }
             Some(FileKind::Pdf) => {
                 let pdfium = self.pdfium.as_ref().ok_or_else(|| anyhow!("PDF support unavailable"))?;
+                let _open = PDF_DOCUMENT.lock();
                 let document = pdfium.load_pdf_from_file(path, None).map_err(|e| anyhow!("Cannot open PDF: {e}"))?;
                 let mut out = Vec::new();
                 for (index, page) in document.pages().iter().enumerate() {
@@ -561,6 +704,75 @@ fn unique() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Author and title from a PDF's document information (the subject when it
+/// has no title).
+fn pdf_meta(document: &pdfium_render::prelude::PdfDocument<'_>) -> DocMeta {
+    let metadata = document.metadata();
+    let tag = |tag| metadata.get(tag).map(|t| t.value().to_string());
+    let author = tag(PdfDocumentMetadataTagType::Author);
+    let title = tag(PdfDocumentMetadataTagType::Title).or_else(|| tag(PdfDocumentMetadataTagType::Subject));
+    DocMeta::new(author.as_deref(), title.as_deref())
+}
+
+/// Core-property XML inside an Office / OpenDocument ZIP: `dc:creator`
+/// (`meta:initial-creator` as a fallback) and `dc:title`.
+fn zip_properties(path: &Path, entry: &str) -> DocMeta {
+    const MAX_PROPERTIES_BYTES: u64 = 1 << 20;
+    let read = || -> Result<String> {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        let file = archive.by_name(entry)?;
+        let mut xml = String::new();
+        file.take(MAX_PROPERTIES_BYTES).read_to_string(&mut xml)?;
+        Ok(xml)
+    };
+    let Ok(xml) = read() else { return DocMeta::default() };
+    let mut reader = Reader::from_str(&xml);
+    let (mut author, mut first_author, mut title) = (None::<String>, None::<String>, None::<String>);
+    let mut current: Option<&'static str> = None;
+    let mut push = |which: Option<&'static str>, value: &str| {
+        let slot = match which {
+            Some("creator") => &mut author,
+            Some("initial") => &mut first_author,
+            Some(_) => &mut title,
+            None => return,
+        };
+        slot.get_or_insert_with(String::new).push_str(value);
+    };
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                current = match tag.local_name().as_ref() {
+                    "creator" => Some("creator"),
+                    "initial-creator" => Some("initial"),
+                    "title" => Some("title"),
+                    _ => None,
+                };
+            }
+            Ok(Event::Text(text)) => push(current, &text.xml10_content()),
+            Ok(Event::CData(text)) => push(current, &text.into_inner()),
+            Ok(Event::GeneralRef(reference)) => {
+                if let Ok(Some(ch)) = reference.resolve_char_ref() {
+                    push(current, ch.encode_utf8(&mut [0; 4]));
+                } else {
+                    let named = match reference.as_ref() {
+                        "amp" => "&",
+                        "lt" => "<",
+                        "gt" => ">",
+                        "quot" => "\"",
+                        "apos" => "'",
+                        _ => "",
+                    };
+                    push(current, named);
+                }
+            }
+            Ok(Event::End(_)) => current = None,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    DocMeta::new(author.or(first_author).as_deref(), title.as_deref())
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {

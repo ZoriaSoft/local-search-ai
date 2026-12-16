@@ -22,6 +22,13 @@ use crate::ocr::Cancelled;
 /// Native output width of `sentence_embedding`; chunks are stored at this
 /// size and shorter Matryoshka dims are produced by truncating + renorming.
 pub const NATIVE_DIM: usize = 768;
+/// Identity of the stored chunk vectors: model, quantization, width and
+/// chunking. An index pack made by a build with another value carries
+/// vectors this build cannot compare with its own; they are dropped on
+/// import and the files are embedded again. Change it whenever the model
+/// file, `NATIVE_DIM`, `CHUNK_TOKENS`, `CHUNK_OVERLAP` or the document
+/// prompt changes.
+pub const VECTOR_ID: &str = "embeddinggemma-2-q4-768/chunk400-80";
 /// Search prompt (model card, "Web / document search", asymmetric).
 pub const QUERY_PREFIX: &str = "task: search result | query: ";
 /// Document chunk target: page text is cut into windows of ~this many

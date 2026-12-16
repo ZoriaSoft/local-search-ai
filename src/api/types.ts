@@ -1,9 +1,9 @@
 // TypeScript mirror of docs/API.md. Offsets are UTF-16 code units.
 
-export type FileKind = "pdf" | "image" | "word" | "excel" | "presentation" | "official" | "email" | "text" | "log";
-export const FILE_KINDS: FileKind[] = ["pdf", "image", "word", "excel", "presentation", "official", "email", "text", "log"];
+export type FileKind = "pdf" | "image" | "word" | "excel" | "presentation" | "official" | "email" | "archive" | "text" | "log";
+export const FILE_KINDS: FileKind[] = ["pdf", "image", "word", "excel", "presentation", "official", "email", "archive", "text", "log"];
 /** Kinds a new folder starts with: everything but `.log` (can be huge). */
-export const DEFAULT_KINDS: FileKind[] = ["pdf", "image", "word", "excel", "presentation", "official", "email", "text"];
+export const DEFAULT_KINDS: FileKind[] = ["pdf", "image", "word", "excel", "presentation", "official", "email", "archive", "text"];
 
 export type ErrorCode =
   | "folder_missing"
@@ -21,7 +21,35 @@ export type ErrorCode =
   | "preview_unavailable"
   | "update_failed"
   | "ocr_language_unavailable"
+  | "pack_invalid"
+  | "pack_unsupported"
+  | "pack_write"
+  | "export_failed"
+  | "member_unavailable"
   | "internal";
+
+/** A shareable index pack (`.zarsiv`): one folder's read text, made on any computer. */
+export interface PackInfo {
+  path: string;
+  /** Unix seconds. */
+  createdAt: number;
+  /** Unix seconds of the folder's last complete scan there, when known. */
+  lastScanAt?: number | null;
+  /** Modification times (Unix seconds) of the oldest and newest file in the pack. */
+  oldestModified?: number | null;
+  newestModified?: number | null;
+  /** Files that could not be read on the computer that made the pack. */
+  failureCount?: number;
+  computer: string | null;
+  /** The folder's path on the computer that made it. */
+  sourceFolder: string;
+  fileCount: number;
+  sizeBytes: number;
+  appVersion: string;
+}
+
+/** Name a pack gets when saved into its own folder (found there automatically). */
+export const PACK_FILE_NAME = "Zoria Arşiv dizini.zarsiv";
 
 export interface ApiError {
   code: ErrorCode;
@@ -66,6 +94,8 @@ export interface IndexProgress {
   watching: boolean;
   cancelling: boolean; // cancel requested, running OCR is being stopped
   cancelled: boolean; // last run was cancelled; a rescan resumes it
+  found?: number; // while listing folders: supported files found so far
+  queued?: number; // …of which new or changed, to be read
   textDone?: number; // first stage: files whose text is read (before their embed); `done` waits for it
   embedDone?: number; // second stage: files whose semantic index is done…
   embedTotal?: number; // …of the files that need one (0 without a model)
@@ -80,8 +110,28 @@ export interface SearchRequest {
   modifiedBefore: number | null;
   minSize?: number | null; // bytes, inclusive
   maxSize?: number | null;
+  /** Result order; relevance when absent. */
+  sort?: SearchSort;
   limit: number;
   offset: number;
+}
+
+/** Result order: ranked, or the whole result set by date, name, size or folder. */
+export type SearchSort = "relevance" | "newest" | "oldest" | "nameAsc" | "nameDesc" | "largest" | "smallest" | "folder";
+export const SEARCH_SORTS: readonly SearchSort[] = ["relevance", "newest", "oldest", "nameAsc", "nameDesc", "largest", "smallest", "folder"];
+
+export type ExportFormat = "xlsx" | "csv";
+
+/** The words of an exported file, in the UI language. */
+export interface ExportLabels {
+  sheet: string;
+  headers: string[];
+  kinds: Record<string, string>;
+}
+
+export interface ExportResult {
+  path: string;
+  rows: number;
 }
 
 export type Range = [number, number];
@@ -143,6 +193,22 @@ export interface PageImage {
   dataUrl: string; // data:image/jpeg;base64,…
 }
 
+/** A word on a scanned page, in fractions (0..1) of the page image. */
+export interface WordBox {
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** The words that match the query on one scanned page (empty for pages
+ *  that have a text layer, whose picture carries no OCR words). */
+export interface PageMatches {
+  page: number;
+  boxes: WordBox[];
+}
+
 export interface UpdateInfo {
   enabled: boolean; // false: this build has no updater key, checks are off
   available: boolean;
@@ -153,6 +219,8 @@ export interface UpdateInfo {
 export type FailureReason =
   | "encrypted"
   | "access_denied"
+  | "network"
+  | "in_use"
   | "too_large"
   | "timeout"
   | "engine_missing"

@@ -1,15 +1,15 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 import type { Backend } from "../api/client";
-import type { ApiError, FileKind, SearchHit } from "../api/types";
-import { FILE_KINDS } from "../api/types";
+import type { ApiError, ExportFormat, FileKind, SearchHit, SearchSort } from "../api/types";
+import { FILE_KINDS, SEARCH_SORTS } from "../api/types";
 import { t } from "../i18n";
 import { formatCount, formatDate } from "../lib/format";
 import { nameRanges } from "../lib/nameRanges";
 import type { IndexRevision } from "../lib/indexRevision";
 import { Highlighted } from "./Highlighted";
 import { KindTile } from "./KindTile";
-import { SearchIcon, WarnIcon } from "./Icons";
+import { DownloadIcon, SearchIcon, WarnIcon } from "./Icons";
 import { Preview } from "./Preview";
 
 export type DateRange = keyof typeof t.filters.dateOptions;
@@ -25,6 +25,10 @@ interface Props {
   onRange: (range: DateRange) => void;
   size: SizeRange;
   onSize: (size: SizeRange) => void;
+  sort: SearchSort;
+  onSort: (sort: SearchSort) => void;
+  onExport: (format: ExportFormat) => void;
+  exporting: boolean;
   onHelp: () => void;
   hits: SearchHit[];
   total: number;
@@ -41,6 +45,56 @@ interface Props {
   onError: (message: string) => void;
 }
 
+/** "Dışa aktar" with its two formats. */
+function ExportMenu({ onExport, busy }: { onExport: (format: ExportFormat) => void; busy: boolean }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: MouseEvent) => {
+      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("mousedown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  const pick = (format: ExportFormat) => {
+    setOpen(false);
+    onExport(format);
+  };
+  return (
+    <div className="menu-wrap" ref={wrap}>
+      <button
+        className="btn small"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={busy}
+        title={t.exporting.title}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {busy ? <span className="spinner" aria-hidden="true" /> : <DownloadIcon size={14} />}
+        {busy ? t.exporting.working : t.exporting.button}
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          <button role="menuitem" onClick={() => pick("xlsx")}>
+            {t.exporting.xlsx}
+          </button>
+          <button role="menuitem" onClick={() => pick("csv")}>
+            {t.exporting.csv}
+          </button>
+          <p className="menu-note">{t.exporting.note}</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SearchView(props: Props) {
   const { backend, query, kinds, onKinds, range, onRange, size, onSize, hits, total, tookMs, loading, error, selected } = props;
@@ -213,12 +267,23 @@ export function SearchView(props: Props) {
             ))}
           </select>
         </label>
+        <label className="select">
+          <span>{t.filters.sort}</span>
+          <select value={props.sort} onChange={(e) => props.onSort(e.target.value as SearchSort)}>
+            {SEARCH_SORTS.map((key) => (
+              <option key={key} value={key}>
+                {t.filters.sortOptions[key]}
+              </option>
+            ))}
+          </select>
+        </label>
         {query.trim() && !error && (
           <span className="result-meta">
             <strong>{formatCount(total)}</strong> {t.search.resultWord}
             {t.search.showing(hits.length, total)} · {t.search.took(tookMs)}
           </span>
         )}
+        {query.trim() && !error && total > 0 && <ExportMenu onExport={props.onExport} busy={props.exporting} />}
       </div>
       <div className="split">
         <section className="results-pane" aria-label={t.search.resultsLabel}>

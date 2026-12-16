@@ -30,6 +30,12 @@ const MAX_METADATA_XML_BYTES: usize = 4 * 1024 * 1024;
 /// A metadata value longer than this is a digest or signature, not text.
 const MAX_METADATA_VALUE_CHARS: usize = 2000;
 
+#[path = "archives.rs"]
+mod archives;
+pub(crate) use archives::{extract_member, member_for_page};
+#[path = "pst.rs"]
+mod pst;
+
 fn file_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let size = std::fs::metadata(path).with_context(|| format!("Cannot read {}", path.display()))?.len();
     if size > limit {
@@ -761,7 +767,7 @@ impl Extractor {
         std::fs::create_dir_all(&self.scratch)?;
         let scratch = ScratchFile(self.scratch.join(format!("carried-{}-{}.{ext}", std::process::id(), unique())));
         std::fs::write(&scratch.0, &carried.bytes).context("Cannot write scratch copy")?;
-        self.read_pages(kind, &scratch.0, ocr, cancel, true)
+        self.read_pages(kind, &scratch.0, ocr, cancel, true, &mut crate::model::DocMeta::default())
     }
 
     /// Appends each carried file's pages, its name heading its first page. A

@@ -123,7 +123,7 @@ fn failed_traversal_preserves_records_and_retry_clears_the_error() {
     std::fs::remove_dir(&child).unwrap();
     // A traversal may fail after the caller has established that its root
     // exists. Its incomplete result must not establish document absence.
-    let present = engine.detached_worker().collect_dir(folder, &child, &FileKind::DEFAULT, &mut Vec::new()).unwrap();
+    let present = engine.detached_worker().collect_dir(folder, &child, &FileKind::DEFAULT, &mut Vec::new(), None).unwrap();
     assert!(present.contains(&path_key(&file)));
     assert_eq!(engine.search(&request("traversalretainedneedle", 20, 0)).unwrap().total, 1);
     assert_eq!(engine.failures(Some(folder)).unwrap().len(), 1);

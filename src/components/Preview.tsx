@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 
 import type { Backend } from "../api/client";
 import { toApiError } from "../api/client";
-import type { ApiError, DocumentView, PageImage, Range } from "../api/types";
+import type { ApiError, DocumentView, PageImage, Range, WordBox } from "../api/types";
 import { t } from "../i18n";
 import { formatDate, formatSize } from "../lib/format";
+import { memberStarts } from "../lib/archiveMembers";
 import type { IndexRevision } from "../lib/indexRevision";
 import { Highlighted } from "./Highlighted";
 import { ExternalIcon, FolderIcon, WarnIcon } from "./Icons";
@@ -38,17 +39,67 @@ function renderWidth(cssWidth: number): number {
   return Math.min(2400, Math.max(400, Math.ceil(pixels / 200) * 200));
 }
 
-function PageImageView({ backend, doc, initialPage, indexRevision }: {
-  backend: Backend; doc: DocumentView; initialPage: number; indexRevision: IndexRevision;
+function PageImageView({ backend, doc, query, initialPage, indexRevision }: {
+  backend: Backend; doc: DocumentView; query: string; initialPage: number; indexRevision: IndexRevision;
 }) {
   const [page, setPage] = useState(initialPage);
   const [image, setImage] = useState<PageImage | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // Matched words on this page (scanned pages only) and the one in focus.
+  const [boxes, setBoxes] = useState<WordBox[]>([]);
+  const [marksLoading, setMarksLoading] = useState(false);
+  const [hit, setHit] = useState(0);
+  // A jump back across pages lands on that page's last match.
+  const landing = useRef<"first" | "last">("first");
   const box = useRef<HTMLDivElement>(null);
   const total = doc.pages.length;
+  const matchPages = doc.pages.filter((p) => p.highlights.length > 0).map((p) => p.index);
 
   useEffect(() => setPage(initialPage), [doc.path, initialPage]);
+
+  useEffect(() => {
+    let live = true;
+    setBoxes([]);
+    setHit(0);
+    if (!query.trim() || !doc.pages[page]?.highlights.length) {
+      landing.current = "first";
+      return;
+    }
+    setMarksLoading(true);
+    backend.getPageMatches(doc.path, page, query).then(
+      (value) => {
+        if (!live || !indexRevision.isCurrent()) return;
+        setBoxes(value.boxes);
+        setHit(landing.current === "last" ? Math.max(0, value.boxes.length - 1) : 0);
+        landing.current = "first";
+        setMarksLoading(false);
+      },
+      // The marks are an aid: without them the page still shows, unmarked.
+      () => live && setMarksLoading(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [backend, doc, page, query, indexRevision]);
+
+  useEffect(() => {
+    box.current?.querySelector(".word-hit.current")?.scrollIntoView({ block: "center", inline: "nearest" });
+  }, [hit, boxes, image]);
+
+  const later = matchPages.some((p) => p > page);
+  const earlier = matchPages.some((p) => p < page);
+  const step = (dir: 1 | -1) => {
+    const next = hit + dir;
+    if (next >= 0 && next < boxes.length) {
+      setHit(next);
+      return;
+    }
+    const target = dir > 0 ? matchPages.find((p) => p > page) : [...matchPages].reverse().find((p) => p < page);
+    if (target === undefined) return;
+    landing.current = dir > 0 ? "first" : "last";
+    setPage(target);
+  };
 
   useEffect(() => {
     let live = true;
@@ -66,20 +117,37 @@ function PageImageView({ backend, doc, initialPage, indexRevision }: {
 
   return (
     <div className="page-image" ref={box}>
-      {total > 1 && (
+      {(total > 1 || matchPages.length > 0) && (
         <div className="pager">
-          <button className="btn small" onClick={() => setPage((p) => Math.max(0, p - 1))} disabled={page === 0} aria-label={t.preview.prevPage}>
-            ‹
-          </button>
-          <span aria-live="polite">{t.preview.pageCounter(page, total)}</span>
-          <button
-            className="btn small"
-            onClick={() => setPage((p) => Math.min(total - 1, p + 1))}
-            disabled={page >= total - 1}
-            aria-label={t.preview.nextPage}
-          >
-            ›
-          </button>
+          {total > 1 && (
+            <>
+              <button className="btn small" onClick={() => setPage((p) => Math.max(0, p - 1))} disabled={page === 0} aria-label={t.preview.prevPage}>
+                ‹
+              </button>
+              <span aria-live="polite">{t.preview.pageCounter(page, total)}</span>
+              <button
+                className="btn small"
+                onClick={() => setPage((p) => Math.min(total - 1, p + 1))}
+                disabled={page >= total - 1}
+                aria-label={t.preview.nextPage}
+              >
+                ›
+              </button>
+            </>
+          )}
+          {matchPages.length > 0 && (
+            <span className="match-nav">
+              <button className="btn small" onClick={() => step(-1)} disabled={hit <= 0 && !earlier}>
+                {t.preview.prevMatch}
+              </button>
+              <span aria-live="polite">
+                {marksLoading ? t.preview.marksLoading : boxes.length > 0 ? t.preview.matchCounter(hit, boxes.length) : null}
+              </span>
+              <button className="btn small" onClick={() => step(1)} disabled={hit >= boxes.length - 1 && !later}>
+                {t.preview.nextMatch}
+              </button>
+            </span>
+          )}
         </div>
       )}
       {error ? (
@@ -90,7 +158,18 @@ function PageImageView({ backend, doc, initialPage, indexRevision }: {
           </button>
         </div>
       ) : image ? (
-        <img src={image.dataUrl} width={image.width} height={image.height} alt={t.preview.pageImageAlt(page, doc.fileName)} />
+        <div className="page-canvas">
+          <img src={image.dataUrl} width={image.width} height={image.height} alt={t.preview.pageImageAlt(page, doc.fileName)} />
+          {boxes.map((b, i) => (
+            <span
+              key={i}
+              className={i === hit ? "word-hit current" : "word-hit"}
+              style={{ left: `${b.x * 100}%`, top: `${b.y * 100}%`, width: `${b.w * 100}%`, height: `${b.h * 100}%` }}
+              title={b.text}
+              aria-hidden="true"
+            />
+          ))}
+        </div>
       ) : (
         <div className="skeleton page-skeleton" aria-busy="true">
           <i />
@@ -188,6 +267,9 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
   const shownMode: Mode = canRender && (mode === "page" || (textless && !textChosen)) ? "page" : "text";
   const showPage = shownMode === "page";
   const folder = doc.path.slice(0, Math.max(doc.path.lastIndexOf("\\"), doc.path.lastIndexOf("/")));
+  const members = doc.kind === "archive" ? memberStarts(doc.pages) : new Set<number>();
+  const openMember = (page: number) => () =>
+    backend.openArchiveMember(doc.path, page).catch((e: unknown) => onError(t.errors[toApiError(e).code]));
 
   return (
     <section className="pane preview" aria-label={doc.fileName} ref={pane}>
@@ -253,7 +335,7 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
           <span>{t.preview.failedPages(failedPages)}</span>
         </div>
       )}
-      {showPage && <PageImageView backend={backend} doc={doc} initialPage={firstMatch ?? 0} indexRevision={indexRevision} />}
+      {showPage && <PageImageView backend={backend} doc={doc} query={query} initialPage={firstMatch ?? 0} indexRevision={indexRevision} />}
       {!showPage && doc.pages.map((page) => (
         <article
           className="page"
@@ -265,6 +347,11 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
             <span>{t.source[page.source]}</span>
             {page.error === null && page.confidence !== null && <span>{t.preview.confidence(page.confidence)}</span>}
             {page.error === null && <span>{t.preview.matches(page.highlights.length)}</span>}
+            {members.has(page.index) && (
+              <button className="btn small member-open" onClick={openMember(page.index)}>
+                <ExternalIcon size={14} /> {t.preview.openMember}
+              </button>
+            )}
           </div>
           {page.error !== null && (
             <div className="notice bad" title={page.error}>

@@ -35,6 +35,12 @@ undoc.workspace = true
 unicode-normalization.workspace = true
 walkdir.workspace = true
 zip.workspace = true
+sevenz-rust2.workspace = true
+outlook-pst.workspace = true
+compressed-rtf.workspace = true
+codepage.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Tests build their 7z fixtures.
+sevenz-rust2 = { workspace = true, features = ["compress", "util"] }

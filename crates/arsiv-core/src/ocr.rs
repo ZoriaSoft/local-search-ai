@@ -38,6 +38,20 @@ pub struct OcrOutput {
     /// Mean word confidence 0..1; None when no words were recognised.
     pub confidence: Option<f32>,
     pub psm: u8,
+    /// Each recognised word with its box, in the image's pixels.
+    pub words: Vec<OcrWord>,
+    /// The image's width and height as Tesseract read it.
+    pub size: (u32, u32),
+}
+
+/// One recognised word and where it sits on the image, in pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcrWord {
+    pub text: String,
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// "ARŞİV 2026 OCR" in Liberation Sans 40 px on a 420×80 grayscale canvas.
@@ -45,6 +59,59 @@ pub struct OcrOutput {
 const PROBE_PNG: &[u8] = include_bytes!("../assets/ocr-probe.png");
 /// Token the probe must yield; digits are font- and model-robust.
 const PROBE_TOKEN: &str = "2026";
+
+/// The wall-clock backstop for one Tesseract run (see the loop in
+/// `recognize_cancellable`).
+fn wall_clock_cap(timeout: Duration) -> Duration {
+    (timeout * 8).max(Duration::from_secs(15 * 60))
+}
+
+/// CPU time the child process has used so far (user + kernel); `None` if
+/// the system cannot tell, and the caller then goes by the wall clock.
+#[cfg(windows)]
+fn process_cpu_time(child: &std::process::Child) -> Option<Duration> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+    // SAFETY: the handle belongs to the live `Child`; the four out-pointers
+    // are valid FILETIME-shaped locals.
+    let ok = unsafe { GetProcessTimes(child.as_raw_handle(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = |t: &FileTime| ((t.high as u64) << 32) | t.low as u64;
+    Some(Duration::from_nanos((ticks(&kernel) + ticks(&user)) * 100))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_time(child: &std::process::Child) -> Option<Duration> {
+    // utime and stime, fields 14 and 15, in clock ticks (USER_HZ = 100 on
+    // every Linux ABI). `nice` execs Tesseract, so the pid is Tesseract's.
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    Some(Duration::from_millis(ticks * 10))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_cpu_time(_child: &std::process::Child) -> Option<Duration> {
+    None
+}
 
 impl OcrConfig {
     /// Proves OCR works end to end: the binary starts, the model file exists
@@ -240,7 +307,15 @@ impl OcrConfig {
                 let _ = child.wait();
                 return Err(Cancelled.into());
             }
-            if started.elapsed() > self.timeout {
+            // The limit is Tesseract's own processing time, not the wall
+            // clock: on a busy office PC (several pages at once, the scan's
+            // other work, the user's programs) a page that needs 30 s of CPU
+            // can wait minutes for it at below-normal priority, and those
+            // pages used to fail as "timed out". The wall clock only backs
+            // up a process that gets no CPU at all for a very long time.
+            let elapsed = started.elapsed();
+            let busy = process_cpu_time(&child).unwrap_or(elapsed);
+            if busy > self.timeout || elapsed > wall_clock_cap(self.timeout) {
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!("Tesseract timed out after {} s", self.timeout.as_secs());
@@ -258,8 +333,10 @@ impl OcrConfig {
             );
         }
         let tsv = String::from_utf8_lossy(&stdout);
-        let (text, confidence) = parse_tsv(tsv.trim_start_matches('\u{feff}'))?;
-        Ok(OcrOutput { text, confidence, psm })
+        let tsv = tsv.trim_start_matches('\u{feff}');
+        let (text, confidence) = parse_tsv(tsv)?;
+        let (words, size) = parse_tsv_words(tsv);
+        Ok(OcrOutput { text, confidence, psm, words, size })
     }
 }
 
@@ -323,6 +400,41 @@ pub fn parse_tsv(tsv: &str) -> Result<(String, Option<f32>)> {
     }
     let confidence = (words > 0).then(|| (conf_sum / words as f64) as f32);
     Ok((out, confidence))
+}
+
+/// The words of Tesseract TSV with their boxes, in reading order, and the
+/// image size from the page row (level 1). Rows that do not parse are
+/// skipped: boxes only mark matches on a preview.
+pub fn parse_tsv_words(tsv: &str) -> (Vec<OcrWord>, (u32, u32)) {
+    let mut lines = tsv.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let column = |name: &str| header.iter().position(|h| *h == name);
+    let (Some(level), Some(text), Some(left), Some(top), Some(width), Some(height)) =
+        (column("level"), column("text"), column("left"), column("top"), column("width"), column("height"))
+    else {
+        return (Vec::new(), (0, 0));
+    };
+    let mut words = Vec::new();
+    let mut size = (0, 0);
+    for row in lines {
+        let fields: Vec<&str> = row.split('\t').collect();
+        if fields.len() < header.len() {
+            continue;
+        }
+        let number = |at: usize| fields[at].trim().parse::<u32>().ok();
+        let (Some(l), Some(t), Some(w), Some(h)) = (number(left), number(top), number(width), number(height)) else { continue };
+        match fields[level] {
+            "1" => size = (w, h),
+            "5" => {
+                let word = fields[text].trim();
+                if !word.is_empty() {
+                    words.push(OcrWord { text: word.to_string(), left: l, top: t, width: w, height: h });
+                }
+            }
+            _ => {}
+        }
+    }
+    (words, size)
 }
 
 /// Port of the lab's pixel-layout-v2 policy: table grid => 3, horizontal form
@@ -465,6 +577,26 @@ mod tests {
     }
 
     #[test]
+    fn tsv_words_keep_their_boxes_and_the_page_size() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   1\t1\t0\t0\t0\t0\t0\t0\t2480\t3508\t-1\t\n\
+                   4\t1\t1\t1\t1\t0\t100\t200\t900\t40\t-1\t\n\
+                   5\t1\t1\t1\t1\t1\t100\t200\t300\t40\t95.1\tKira\n\
+                   5\t1\t1\t1\t1\t2\t420\t201\t280\t39\t91\tbedeli\n\
+                   5\t1\t1\t1\t1\t3\t720\t201\t10\t39\t0\t \n";
+        let (words, size) = parse_tsv_words(tsv);
+        assert_eq!(size, (2480, 3508));
+        assert_eq!(
+            words,
+            [
+                OcrWord { text: "Kira".into(), left: 100, top: 200, width: 300, height: 40 },
+                OcrWord { text: "bedeli".into(), left: 420, top: 201, width: 280, height: 39 },
+            ]
+        );
+        assert_eq!(parse_tsv_words("garbage"), (Vec::new(), (0, 0)));
+    }
+
+    #[test]
     fn check_reports_missing_binary_and_model() {
         let dir = tempfile::tempdir().unwrap();
         let error = config(dir.path().join("nope"), dir.path().into()).check(dir.path()).unwrap_err();
@@ -567,6 +699,31 @@ mod cancel_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    /// The time limit counts Tesseract's own CPU time: a process that only
+    /// waits (for the CPU, on a busy PC) is not cut off, one that works
+    /// past the limit is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_time_limit_counts_processing_not_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sayfa.png");
+        GrayImage::from_pixel(40, 40, image::Luma([255])).save(&image).unwrap();
+        let config = |script: &str| {
+            let binary = dir.path().join(format!("tesseract-{}", script.len()));
+            std::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            OcrConfig { binary, tessdata: dir.path().to_path_buf(), language: "tur".into(), timeout: Duration::from_secs(1), threads: 1 }
+        };
+        let waiting = config("sleep 3; echo bitti >&2; exit 1");
+        let error = waiting.recognize_cancellable(&image, Some(6), None).unwrap_err();
+        assert!(format!("{error:#}").contains("exited with"), "a waiting process is not timed out: {error:#}");
+        let working = config("while :; do :; done");
+        let started = Instant::now();
+        let error = working.recognize_cancellable(&image, Some(6), None).unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
 
     /// A cancel kills the running Tesseract process within one poll instead
     /// of waiting for it (or for the 120 s timeout).

@@ -10,6 +10,12 @@
 //! - `şimşek~`, `muhasebe~2`: also words one (or two) letters different
 //!   (typos, OCR slips); ranks like a plain word
 //! - `kira&`: the word's office synonyms (icar) count as much as the word
+//! - fields: `ad:kira` (file name), `klasör:muhasebe`, `tür:pdf,word`,
+//!   `yazar:`, `konu:` (title, e-mail subject, the letter's "Konu:" line),
+//!   `kimden:`, `kime:`, `tarih:12.03.2024` (a date written in the text;
+//!   also `03.2024`, `2024`, `2023..2024`), `değişti:2024` (file date).
+//!   A value with spaces is quoted: `konu:"kira artışı"`. `-klasör:yedek`
+//!   rules a field out. English names work too (`name:`, `type:`, `date:`).
 //!
 //! Operator words are recognised only in capitals (`VE`, `VEYA`, `DEĞİL`,
 //! `AND`, `OR`, `NOT`), so a query like "kira ve depozito" keeps its plain
@@ -26,13 +32,118 @@ pub struct QueryConstraints {
     pub near: Vec<(String, String, u32)>,
     /// Patterns with `*` / `?` that must match a word.
     pub wildcards: Vec<String>,
+    /// `ad:`, `tür:`, `tarih:` … every one must hold.
+    pub fields: Vec<FieldFilter>,
+    /// `-ad:`, `-klasör:` … none may hold.
+    pub excluded_fields: Vec<FieldFilter>,
 }
 
 impl QueryConstraints {
     pub fn is_empty(&self) -> bool {
-        self.required.is_empty() && self.excluded.is_empty() && self.near.is_empty() && self.wildcards.is_empty()
+        self.required.is_empty()
+            && self.excluded.is_empty()
+            && self.near.is_empty()
+            && self.wildcards.is_empty()
+            && self.fields.is_empty()
+            && self.excluded_fields.is_empty()
     }
 }
+
+/// Document fields a query can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldName {
+    /// The file's own name.
+    Name,
+    /// Any folder on the way to the file.
+    Folder,
+    Author,
+    /// Document title, e-mail subject, an official letter's "Konu:" line.
+    Title,
+    /// E-mail sender.
+    Sender,
+    /// E-mail recipients (To and Cc).
+    Recipient,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldFilter {
+    /// Every word of the value starts a word of the field.
+    Text(FieldName, String),
+    /// One of these kinds.
+    Kinds(Vec<FileKind>),
+    /// A date written in the text, `YYYYMMDD` first and last day.
+    TextDate(i64, i64),
+    /// The file's modified date, `YYYYMMDD` first and last day.
+    Modified(i64, i64),
+}
+
+enum FieldKey {
+    Text(FieldName),
+    Kinds,
+    TextDate,
+    Modified,
+}
+
+/// `ad`, `klasör`, … in either language, any case, with or without
+/// Turkish letters.
+fn field_key(name: &str) -> Option<FieldKey> {
+    let name = crate::turkish::ascii_fold(&crate::turkish::turkish_lower(name));
+    Some(match name.as_str() {
+        "ad" | "adi" | "dosya" | "name" | "filename" => FieldKey::Text(FieldName::Name),
+        "klasor" | "dizin" | "folder" => FieldKey::Text(FieldName::Folder),
+        "yazar" | "author" => FieldKey::Text(FieldName::Author),
+        "konu" | "baslik" | "title" | "subject" => FieldKey::Text(FieldName::Title),
+        "kimden" | "gonderen" | "from" => FieldKey::Text(FieldName::Sender),
+        "kime" | "alici" | "to" => FieldKey::Text(FieldName::Recipient),
+        "tur" | "tip" | "type" | "kind" => FieldKey::Kinds,
+        "tarih" | "date" => FieldKey::TextDate,
+        "degisti" | "degistirilme" | "modified" => FieldKey::Modified,
+        _ => return None,
+    })
+}
+
+/// A kind by any of the words people use for it (`resim`, `eposta`, `xlsx`).
+pub fn kind_alias(word: &str) -> Option<FileKind> {
+    let word = crate::turkish::ascii_fold(&crate::turkish::turkish_lower(word.trim().trim_start_matches('.')));
+    Some(match word.as_str() {
+        "pdf" => FileKind::Pdf,
+        "resim" | "gorsel" | "foto" | "fotograf" | "image" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "tarama" => FileKind::Image,
+        "word" | "belge" | "doc" | "docx" | "odt" | "rtf" => FileKind::Word,
+        "excel" | "tablo" | "xls" | "xlsx" | "ods" => FileKind::Excel,
+        "sunum" | "powerpoint" | "ppt" | "pptx" | "odp" | "presentation" => FileKind::Presentation,
+        "eposta" | "e-posta" | "posta" | "mail" | "email" | "e-mail" | "eml" | "msg" => FileKind::Email,
+        "resmi" | "resmiyazi" | "official" | "eyp" | "udf" => FileKind::Official,
+        "metin" | "text" | "txt" | "csv" | "html" => FileKind::Text,
+        "log" | "gunluk" => FileKind::Log,
+        "arsiv" | "archive" | "zip" | "rar" | "7z" | "sikistirilmis" => FileKind::Archive,
+        _ => return None,
+    })
+}
+
+/// The filter a `name:value` pair stands for; `None` keeps it a plain word.
+fn field_filter(key: FieldKey, value: &str) -> Option<FieldFilter> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match key {
+        FieldKey::Text(name) => Some(FieldFilter::Text(name, value.to_string())),
+        FieldKey::Kinds => {
+            let mut kinds = Vec::new();
+            for part in value.split([',', ';', '|']).filter(|p| !p.trim().is_empty()) {
+                let kind = kind_alias(part)?;
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            (!kinds.is_empty()).then_some(FieldFilter::Kinds(kinds))
+        }
+        FieldKey::TextDate => crate::dates::parse_range(value).map(|(a, b)| FieldFilter::TextDate(a, b)),
+        FieldKey::Modified => crate::dates::parse_range(value).map(|(a, b)| FieldFilter::Modified(a, b)),
+    }
+}
+
+use crate::model::FileKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedQuery {
@@ -243,6 +354,32 @@ pub fn parse(query: &str) -> ParsedQuery {
         }
         let excluded = *sign == Some('-') || pending_not;
         let required = *sign == Some('+') || pending_and;
+        if let Token::Word(word) = token {
+            if let Some((name, value)) = word.split_once(':') {
+                if let Some(key) = field_key(name) {
+                    // `konu:"kira artışı"`: the quote is the next token.
+                    let (value, used) = match (value.is_empty(), tokens.get(i + 1)) {
+                        (true, Some((None, Token::Phrase(phrase)))) => (phrase.clone(), 2),
+                        _ => (value.to_string(), 1),
+                    };
+                    if let Some(filter) = field_filter(key, &value) {
+                        operator = true;
+                        pending_not = false;
+                        pending_and = false;
+                        if excluded {
+                            if !constraints.excluded_fields.contains(&filter) {
+                                constraints.excluded_fields.push(filter);
+                            }
+                        } else if !constraints.fields.contains(&filter) {
+                            constraints.fields.push(filter);
+                        }
+                        last_kept = None;
+                        i += used;
+                        continue;
+                    }
+                }
+            }
+        }
         pending_not = false;
         pending_and = false;
         if excluded {
@@ -372,6 +509,43 @@ mod tests {
         // Too short, or not a distance: left as typed.
         assert_eq!(parse("ab~").extra, []);
         assert_eq!(parse("ab~5").text, "ab~5");
+    }
+
+    #[test]
+    fn field_filters() {
+        let parsed = parse("kira ad:sözleşme Klasör:Muhasebe tür:pdf,Word konu:\"kira artışı\" -klasör:yedek");
+        assert_eq!(parsed.text, "kira");
+        assert_eq!(
+            parsed.constraints.fields,
+            [
+                FieldFilter::Text(FieldName::Name, "sözleşme".into()),
+                FieldFilter::Text(FieldName::Folder, "Muhasebe".into()),
+                FieldFilter::Kinds(vec![FileKind::Pdf, FileKind::Word]),
+                FieldFilter::Text(FieldName::Title, "kira artışı".into()),
+            ]
+        );
+        assert_eq!(parsed.constraints.excluded_fields, [FieldFilter::Text(FieldName::Folder, "yedek".into())]);
+
+        let parsed = parse("tarih:03.2024 değişti:2023 kimden:ayse yazar:Mehmet");
+        assert_eq!(parsed.text, "");
+        assert_eq!(
+            parsed.constraints.fields,
+            [
+                FieldFilter::TextDate(20240301, 20240331),
+                FieldFilter::Modified(20230101, 20231231),
+                FieldFilter::Text(FieldName::Sender, "ayse".into()),
+                FieldFilter::Text(FieldName::Author, "Mehmet".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_or_unreadable_fields_stay_words() {
+        for query in ["saat:10", "http://ornek", "tarih:dün", "tür:fotokopi", "ad:"] {
+            let parsed = parse(query);
+            assert!(parsed.constraints.fields.is_empty(), "{query}: {parsed:?}");
+            assert_eq!(parsed.text, query);
+        }
     }
 
     #[test]

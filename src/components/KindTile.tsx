@@ -9,6 +9,7 @@ const SHORT: Record<FileKind, string> = {
   presentation: "PPT",
   official: "UDF",
   email: "EML",
+  archive: "ZIP",
   text: "TXT",
   log: "LOG",
 };

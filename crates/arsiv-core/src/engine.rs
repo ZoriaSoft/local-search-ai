@@ -17,13 +17,14 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::catalog::{display_path, is_within, normalize_folder, Catalog, FailureInfo, FileRecord, FolderInfo};
-use crate::embed::{document_title, ChunkVector, EmbedConfig, Embedder};
+use crate::embed::{document_title, EmbedConfig, Embedder};
 use crate::extract::{Extractor, MAX_IMAGE_FILE_BYTES, MAX_OFFICE_FILE_BYTES, MAX_TEXT_FILE_BYTES};
 use crate::index::{
-    lead_snippet, page_stats, query_terms, quoted_phrases, terms_present, snippets, utf16_ranges, Matcher, SearchFilter, SearchIndex, SearchOptions,
+    date_snippet, lead_snippet, page_stats, query_terms, quoted_phrases, terms_present, snippets, utf16_ranges, Matcher, SearchFilter, SearchIndex, SearchOptions,
     SearchResults,
 };
-use crate::model::{is_low_confidence, ExtractedDocument, FileKind, TextSource};
+use crate::model::{is_low_confidence, DocMeta, ExtractedDocument, FileKind, TextSource, WordBox};
+use crate::query::{FieldFilter, QueryConstraints};
 use crate::ocr::{is_cancelled, Cancelled, OcrConfig};
 use crate::schedule::{local_now, local_to_unix, FolderSchedule};
 use crate::vectors::{
@@ -34,7 +35,15 @@ use crate::vectors::{
 /// The values were measured on a labelled 200-document Turkish corpus.
 pub const LOW_CONFIDENCE_FLOOR: f32 = 0.60;
 const SNIPPET_WIDTH: usize = 220;
+/// Pages a `tarih:` result looks through for the date it shows.
+const FIELD_SNIPPET_PAGES: i64 = 2_000;
+/// A scan makes its first batch searchable after this many files...
 const COMMIT_EVERY: usize = 25;
+/// ...and later batches at most this often. Each index commit syncs the
+/// index files to disk and reloads the searcher while every worker waits
+/// for the writer; committing every 25 files made a large folder spend
+/// most of its time committing (about 13 files/s with the CPU idle).
+const COMMIT_GAP: Duration = Duration::from_secs(5);
 /// Rendered preview pages kept in memory (each a JPEG of ~100–400 KB).
 const PAGE_IMAGE_CACHE: usize = 24;
 pub const PAGE_IMAGE_MIN_WIDTH: u32 = 200;
@@ -101,6 +110,10 @@ pub struct IndexProgress {
     pub text_done: usize,
     /// Files a cancelled scan never read (0 otherwise).
     pub unread: usize,
+    /// While the folders are listed (`Scanning`): supported files found so
+    /// far, and how many of them are new or changed and will be read.
+    pub found: usize,
+    pub queued: usize,
     /// Set while idle: catalogued files whose text is read but whose
     /// semantic index is pending (embedded=0). `None` without a model.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +141,8 @@ impl IndexProgress {
             embed_total: 0,
             text_done: 0,
             unread: 0,
+            found: 0,
+            queued: 0,
             pending_embed: None,
         }
     }
@@ -211,6 +226,34 @@ pub struct SearchTiming {
     pub total: f64,
 }
 
+/// Order of the results. `Relevance` is the ranked order; the others sort
+/// the complete result set (ties keep the relevance order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    Newest,
+    Oldest,
+    NameAsc,
+    NameDesc,
+    Largest,
+    Smallest,
+    Folder,
+}
+
+impl SearchSort {
+    pub fn parse(value: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(value.to_string())).ok()
+    }
+}
+
+/// Most rows one export writes (Excel's sheet holds 1,048,576).
+pub const EXPORT_MAX_ROWS: usize = 1_000_000;
+/// Rows of an export that get an excerpt; reading page text for every one
+/// of 100,000 results would make the export take minutes.
+pub const EXPORT_EXCERPT_ROWS: usize = 2_000;
+
 #[derive(Clone, Debug)]
 pub struct SearchRequest {
     pub query: String,
@@ -220,6 +263,7 @@ pub struct SearchRequest {
     /// File size bounds in bytes (inclusive); `None` = unbounded.
     pub min_size: Option<i64>,
     pub max_size: Option<i64>,
+    pub sort: SearchSort,
     pub limit: usize,
     pub offset: usize,
 }
@@ -260,6 +304,41 @@ pub struct PageImage {
 }
 
 type PageImageKey = (String, usize, u32, i64, Option<u32>);
+type PageWordsKey = (String, usize, i64, Option<u32>);
+
+/// Where a query's matches sit on a scanned page: word boxes as fractions
+/// of the page, in reading order, for marking them on the "Sayfa" image.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageMatches {
+    pub page: usize,
+    pub boxes: Vec<WordBox>,
+}
+
+/// Scanned pages whose OCR words are kept in memory for match boxes.
+const PAGE_WORDS_CACHE: usize = 16;
+
+/// The words that the matcher marks, looking at the words joined the way
+/// OCR text is (so stems, phrases and Turkish folding work as in the text).
+fn matched_boxes(words: &[WordBox], matcher: &Matcher) -> Vec<WordBox> {
+    let mut text = String::new();
+    let mut spans = Vec::with_capacity(words.len());
+    for word in words {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let start = text.len();
+        text.push_str(&word.text);
+        spans.push((start, text.len()));
+    }
+    let ranges = matcher.page_ranges(&text);
+    words
+        .iter()
+        .zip(spans)
+        .filter(|(_, (start, end))| ranges.iter().any(|&(from, to)| from < *end && *start < to))
+        .map(|(word, _)| word.clone())
+        .collect()
+}
 
 /// Typed failure codes matching docs/API.md `ErrorCode`.
 #[derive(Debug, thiserror::Error)]
@@ -274,7 +353,7 @@ impl EngineError {
             EngineError::Coded { code, .. } => code,
         }
     }
-    fn new(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> anyhow::Error {
         EngineError::Coded { code, message: message.into() }.into()
     }
 }
@@ -326,6 +405,11 @@ enum Job {
     Purge(i64),
     /// Run the embedding backfill now ("Şimdi tamamla" after a cancel).
     Embed,
+    /// Scan folders just added from an index pack (reads only what changed
+    /// since the pack was made, after rebuilding the search index). Like
+    /// `Purge`, never discarded by a cancel: the import itself cancels the
+    /// run in progress to get the scan lock.
+    Imported(Vec<i64>),
     /// Scan every folder again after a removal stopped a run. Like `Purge`,
     /// never discarded by the cancel that removal caused.
     Resume,
@@ -364,8 +448,13 @@ pub struct Engine {
     /// its records through an in-flight store.
     scan: Arc<Mutex<()>>,
     index_dir: PathBuf,
+    /// `catalog.db`, read through its own connection by pack exports.
+    catalog_path: PathBuf,
+    /// Local scratch directory (OCR renders, index packs in transit).
+    scratch_dir: PathBuf,
     ready: Arc<Ready>,
     page_images: Mutex<lru::LruCache<PageImageKey, Arc<PageImage>>>,
+    page_words: Mutex<lru::LruCache<PageWordsKey, Arc<Vec<WordBox>>>>,
     /// The timed run the scheduler started, until it ends or its window closes.
     timed: Mutex<Option<TimedRun>>,
 }
@@ -411,20 +500,15 @@ fn path_key(path: &Path) -> String {
     display_path(path)
 }
 
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Junctions need not have the symlink tag, but all reparse points
-        // have this bit. Full scans and watcher updates share this policy.
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
+/// A link that redirects traversal: a symlink, or on Windows a junction or
+/// any other name-surrogate reparse point — exactly what
+/// `FileType::is_symlink` reports there. Every other reparse point is an
+/// ordinary file or folder: OneDrive/SharePoint "Files On-Demand"
+/// placeholders and deduplicated files on a file server carry one too, and
+/// treating the plain reparse attribute as a link silently skipped whole
+/// synced trees. Full scans and watcher updates share this policy.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn is_absent(error: &std::io::Error) -> bool {
@@ -436,6 +520,14 @@ fn is_absent(error: &std::io::Error) -> bool {
 /// ancestors even for vanished paths; a watcher can deliver a leaf below a
 /// junction without ever delivering an event for the junction itself.
 fn allowed_child_path(root: &Path, path: &Path) -> std::io::Result<bool> {
+    allowed_child_path_cached(root, path, None)
+}
+
+/// `allowed_child_path` for many files of one run: a folder between a file
+/// and its root that was already checked in this run is not asked again.
+/// Without it every file cost one request per folder level — on a network
+/// share, tens of round trips per file before a byte was read.
+fn allowed_child_path_cached(root: &Path, path: &Path, checked: Option<&Mutex<HashSet<PathBuf>>>) -> std::io::Result<bool> {
     if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
         return Ok(false);
     }
@@ -460,9 +552,17 @@ fn allowed_child_path(root: &Path, path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     for child in children.into_iter().rev() {
+        let folder = child != path;
+        if folder && checked.is_some_and(|checked| checked.lock().contains(child)) {
+            continue;
+        }
         match std::fs::symlink_metadata(child) {
-            Ok(meta) if is_link_or_reparse(&meta) => return Ok(false),
-            Ok(_) => {},
+            Ok(meta) if is_link(&meta) => return Ok(false),
+            Ok(meta) => {
+                if let Some(checked) = checked.filter(|_| folder && meta.is_dir()) {
+                    checked.lock().insert(child.to_path_buf());
+                }
+            }
             Err(error) if is_absent(&error) => {},
             Err(error) => return Err(error),
         }
@@ -473,7 +573,9 @@ fn allowed_child_path(root: &Path, path: &Path) -> std::io::Result<bool> {
 impl Engine {
     pub fn open(paths: EnginePaths, on_progress: ProgressSink, on_changed: ChangedSink) -> Result<Arc<Self>> {
         let index_dir = paths.data_dir.join("index");
-        let catalog = Arc::new(Mutex::new(Catalog::open(&paths.data_dir.join("catalog.db"))?));
+        let catalog_path = paths.data_dir.join("catalog.db");
+        let scratch_dir = paths.data_dir.join("scratch");
+        let catalog = Arc::new(Mutex::new(Catalog::open(&catalog_path)?));
         let missing_index = !index_dir.join("meta.json").is_file();
         let index = Arc::new(SearchIndex::open(&index_dir)?);
         // A nonempty index can still have missed the last SQLite batch.
@@ -490,7 +592,7 @@ impl Engine {
         let extractor = Arc::new(Extractor::new(
             &paths.pdfium_dir,
             ocr,
-            paths.data_dir.join("scratch"),
+            scratch_dir.clone(),
             paths.ocr_jobs,
         )
         .with_deskew(paths.deskew));
@@ -528,9 +630,14 @@ impl Engine {
             watcher: Mutex::new(None),
             scan: Arc::new(Mutex::new(())),
             index_dir,
+            catalog_path,
+            scratch_dir,
             ready: Arc::new(Ready::default()),
             page_images: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(PAGE_IMAGE_CACHE).expect("non-zero cache"),
+            )),
+            page_words: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(PAGE_WORDS_CACHE).expect("non-zero cache"),
             )),
             timed: Mutex::new(None),
         });
@@ -710,28 +817,119 @@ impl Engine {
 
     /// Adds a folder indexing only `kinds` (every kind when `None`).
     pub fn add_folder(&self, path: &str, kinds: Option<&[FileKind]>) -> Result<FolderInfo> {
-        let folder = Path::new(path);
-        if !folder.is_dir() {
-            return Err(EngineError::new("folder_missing", format!("Not a folder: {path}")));
-        }
-        let id = {
-            let catalog = self.catalog.lock();
-            catalog
-                .add_folder_with_kinds(path, kinds.unwrap_or(&FileKind::DEFAULT))
-                .map_err(|e| match e.to_string().as_str() {
-                    "folder_duplicate" => EngineError::new("folder_duplicate", path),
-                    "folder_nested" => EngineError::new("folder_nested", path),
-                    "kinds_empty" => EngineError::new("kinds_empty", "Select at least one file kind"),
-                    _ => e,
-                })?
-        };
+        let id = self.register_folder(path, kinds.unwrap_or(&FileKind::DEFAULT))?;
         let registered = self.catalog.lock().folder_path(id)?.ok_or_else(|| anyhow!("folder vanished"))?;
         self.watch_folder(&registered)?;
         self.jobs.send(Job::Folder(id)).map_err(|_| anyhow!("indexer stopped"))?;
+        self.folder_info(id)
+    }
+
+    fn folder_info(&self, id: i64) -> Result<FolderInfo> {
         self.folders()?
             .into_iter()
             .find(|f| f.id == id)
             .ok_or_else(|| anyhow!("folder vanished"))
+    }
+
+    /// Catalog row for a new folder, with the API's error codes.
+    fn register_folder(&self, path: &str, kinds: &[FileKind]) -> Result<i64> {
+        if !Path::new(path).is_dir() {
+            return Err(EngineError::new("folder_missing", format!("Not a folder: {path}")));
+        }
+        self.catalog.lock().add_folder_with_kinds(path, kinds).map_err(|e| match e.to_string().as_str() {
+            "folder_duplicate" => EngineError::new("folder_duplicate", path),
+            "folder_nested" => EngineError::new("folder_nested", path),
+            "kinds_empty" => EngineError::new("kinds_empty", "Select at least one file kind"),
+            _ => e,
+        })
+    }
+
+    /// Adds a folder starting from an index pack (`pack.rs`) made on any
+    /// computer for the same folder: its text, OCR and vectors are taken
+    /// over, and the scan that follows reads only files that changed since.
+    /// `pack` may sit on a network share; it is copied locally first.
+    pub fn add_folder_from_pack(&self, path: &str, kinds: Option<&[FileKind]>, pack: &Path) -> Result<FolderInfo> {
+        if !Path::new(path).is_dir() {
+            return Err(EngineError::new("folder_missing", format!("Not a folder: {path}")));
+        }
+        crate::pack::read_pack_info(pack)?;
+        let local = crate::pack::LocalPack::copy(pack, &self.scratch_dir)?;
+        let keep_vectors = local.meta("vector_id")?.as_deref() == Some(crate::embed::VECTOR_ID);
+        let kinds = kinds.unwrap_or(&FileKind::DEFAULT).to_vec();
+        // The import changes the catalog like a scan does, so it takes the
+        // scan lock; a run in progress (maybe hours of OCR elsewhere) is
+        // cancelled first and resumed afterwards, as `remove_folder` does.
+        let resume = !self.progress.lock().cancelling && self.cancel_indexing();
+        let imported = {
+            let _scan = self.scan.lock();
+            self.register_folder(path, &kinds).and_then(|id| {
+                let result = self.catalog.lock().import_pack(id, local.path(), &kinds, keep_vectors);
+                match result {
+                    Ok(_) => {
+                        if self.embedder.is_some() {
+                            self.load_folder_vectors(id)?;
+                        }
+                        Ok(id)
+                    }
+                    Err(error) => {
+                        let _ = self.catalog.lock().remove_folder(id);
+                        Err(error)
+                    }
+                }
+            })
+        };
+        drop(local);
+        if resume {
+            let _ = self.jobs.send(Job::Resume);
+        }
+        let id = imported?;
+        let registered = self.catalog.lock().folder_path(id)?.ok_or_else(|| anyhow!("folder vanished"))?;
+        self.watch_folder(&registered)?;
+        self.jobs.send(Job::Imported(vec![id])).map_err(|_| anyhow!("indexer stopped"))?;
+        self.folder_info(id)
+    }
+
+    fn load_folder_vectors(&self, folder_id: i64) -> Result<()> {
+        let chunks = self.catalog.lock().folder_chunks(folder_id)?;
+        let mut by_path: HashMap<String, (FileKind, i64, Vec<(usize, Vec<f32>)>)> = HashMap::new();
+        for (path, kind, modified, page, vector) in chunks {
+            by_path.entry(path).or_insert((kind, modified, Vec::new())).2.push((page, vector));
+        }
+        for (path, (kind, modified, chunks)) in by_path {
+            self.vectors.set(&path, kind, modified, &chunks);
+        }
+        Ok(())
+    }
+
+    /// Writes the index pack of one folder to `dest` (any folder, a network
+    /// share included). Reads a consistent snapshot of the catalog while
+    /// indexing and search go on; files not read yet are simply not in it.
+    pub fn export_folder_pack(&self, id: i64, dest: &Path, app_version: &str) -> Result<crate::pack::PackInfo> {
+        let (root, kinds) = {
+            let catalog = self.catalog.lock();
+            let root = catalog
+                .folder_path(id)?
+                .ok_or_else(|| EngineError::new("folder_missing", format!("No folder with id {id}")))?;
+            (root, catalog.folder_kinds(id)?.unwrap_or_default())
+        };
+        let ocr_language = self.extractor.ocr_language();
+        let meta = crate::pack::PackMeta {
+            app_version,
+            ocr_language: &ocr_language,
+            vector_id: crate::embed::VECTOR_ID,
+            extract_version: crate::catalog::EXTRACT_VERSION,
+        };
+        crate::pack::write_pack(&self.catalog_path, &self.scratch_dir, id, &root, &kinds, &meta, dest)
+    }
+
+    /// What a pack holds, for the UI to show before it is used.
+    pub fn pack_info(&self, pack: &Path) -> Result<crate::pack::PackInfo> {
+        crate::pack::read_pack_info(pack)
+    }
+
+    /// A pack saved inside `folder` under its standard name, if any.
+    pub fn find_folder_pack(&self, folder: &Path) -> Option<crate::pack::PackInfo> {
+        crate::pack::find_in_folder(folder)
     }
 
     /// Changes which kinds a folder indexes. Records of kinds no longer
@@ -955,6 +1153,28 @@ impl Engine {
     /// `search` plus how long each stage took (`SearchTiming`); the results
     /// are the same. `ARSIV_SEARCH_TIMING=1` prints the stages to stderr.
     pub fn search_timed(&self, request: &SearchRequest) -> Result<(SearchResponse, SearchTiming)> {
+        self.search_window(request, request.limit.clamp(1, 200), usize::MAX)
+    }
+
+    /// Every result of `request` (from `offset`, up to `EXPORT_MAX_ROWS`)
+    /// written to `dest` as Excel or CSV, in the requested order. Returns
+    /// the number of rows written.
+    pub fn export_results(
+        &self,
+        request: &SearchRequest,
+        format: crate::export::ExportFormat,
+        labels: &crate::export::ExportLabels,
+        dest: &Path,
+    ) -> Result<usize> {
+        let (response, _) = self.search_window(request, EXPORT_MAX_ROWS, EXPORT_EXCERPT_ROWS)?;
+        crate::export::write(dest, format, &response.hits, labels).map_err(|e| EngineError::new("export_failed", format!("{e:#}")))?;
+        Ok(response.hits.len())
+    }
+
+    /// The search behind `search_timed` and `export_results`: `limit`
+    /// results from `request.offset`, excerpts for the first
+    /// `excerpt_rows` of them.
+    fn search_window(&self, request: &SearchRequest, limit: usize, excerpt_rows: usize) -> Result<(SearchResponse, SearchTiming)> {
         let started = Instant::now();
         let print = std::env::var_os("ARSIV_SEARCH_TIMING").is_some();
         let mut timing = SearchTiming::default();
@@ -971,9 +1191,12 @@ impl Engine {
         let sized = request.min_size.is_some() || request.max_size.is_some();
         let constrained = !parsed.constraints.is_empty() || sized;
         if query_terms(query).is_empty() {
-            return Err(EngineError::new("query_empty", "Query has no searchable words"));
+            // `tür:pdf tarih:2024`, `yazar:ayşe`: fields alone list files.
+            if parsed.constraints.fields.is_empty() {
+                return Err(EngineError::new("query_empty", "Query has no searchable words"));
+            }
+            return self.field_window(request, &parsed.constraints, limit, excerpt_rows, started);
         }
-        let limit = request.limit.clamp(1, 200);
         let filter = SearchFilter {
             kinds: &request.kinds,
             modified_after: request.modified_after,
@@ -999,7 +1222,8 @@ impl Engine {
         lap(&mut timing.embed);
         // Fusion and filename promotion must see a stable candidate union,
         // independent of the requested page. Pure BM25 keeps bounded retrieval.
-        let depth = if vector_query.is_some() || constrained {
+        let sorted = request.sort != SearchSort::Relevance;
+        let depth = if vector_query.is_some() || constrained || sorted {
             usize::MAX
         } else {
             request.offset.saturating_add(limit)
@@ -1102,16 +1326,38 @@ impl Engine {
             first.append(&mut ranked);
             ranked = first;
         }
+        if sorted {
+            sort_hits(&mut ranked, request.sort, &catalog.sort_keys()?);
+        }
         lap(&mut timing.fusion);
         let mut hits = Vec::new();
         // Identical files (same content_hash, e.g. logcat dumps kept in two
         // folders) get one snippet computation each — the text, the scan and
         // the highlights are the same work done twice otherwise.
         let mut snippet_cache: HashMap<(String, usize), Vec<(String, Vec<(usize, usize)>)>> = HashMap::new();
-        for hit in ranked.into_iter().skip(request.offset).take(limit) {
+        for (row, hit) in ranked.into_iter().skip(request.offset).take(limit).enumerate() {
             let hit_started = Instant::now();
             let Some(record) = catalog.file(&hit.path)? else { continue };
             let mut found = Vec::new();
+            if row >= excerpt_rows {
+                hits.push(SearchHit {
+                    file_name: Path::new(&hit.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    folder: Path::new(&hit.path).parent().map(path_key).unwrap_or_default(),
+                    name_only: name_only.contains(&hit.path),
+                    path: hit.path,
+                    kind: record.kind,
+                    size: record.size,
+                    modified: record.modified,
+                    page_count: record.page_count,
+                    low_confidence_pages: record.low_confidence_pages,
+                    ocr_pages: record.ocr_pages,
+                    failed_pages: record.failed_pages,
+                    semantic_only: hit.semantic_only,
+                    score: hit.score,
+                    snippets: Vec::new(),
+                });
+                continue;
+            }
             let dedup = record.content_hash.clone().unwrap_or_else(|| hit.path.clone());
             if let Some(cached) = snippet_cache.get(&(dedup.clone(), hit.page)) {
                 found = cached.iter().map(|(text, highlights)| Snippet { page: Some(hit.page), text: text.clone(), highlights: highlights.clone() }).collect();
@@ -1189,6 +1435,99 @@ impl Engine {
                 request.query, timing.total, timing.embed, timing.bm25, timing.coverage, timing.fusion, timing.vectors, timing.snippets, timing.catalog_wait
             );
         }
+        Ok((SearchResponse { total, hits, took_ms: started.elapsed().as_millis() as u64 }, timing))
+    }
+
+    /// A query of fields only: every file the fields allow, newest first
+    /// (or in the requested order). A `tarih:` hit opens on the first page
+    /// that writes a day in the range, with those dates marked.
+    fn field_window(
+        &self,
+        request: &SearchRequest,
+        constraints: &QueryConstraints,
+        limit: usize,
+        excerpt_rows: usize,
+        started: Instant,
+    ) -> Result<(SearchResponse, SearchTiming)> {
+        let mut timing = SearchTiming::default();
+        let (allowed, ruled_out) = self.index.constraint_paths(constraints)?;
+        let mut allowed = allowed.unwrap_or_default();
+        allowed.retain(|path| !ruled_out.contains(path));
+        if request.min_size.is_some() || request.max_size.is_some() {
+            let in_range = self.catalog.lock().paths_in_size(request.min_size, request.max_size)?;
+            allowed.retain(|path| in_range.contains(path));
+        }
+        let date_ranges: Vec<(i64, i64)> = constraints
+            .fields
+            .iter()
+            .filter_map(|field| match field {
+                FieldFilter::TextDate(first, last) => Some((*first, *last)),
+                _ => None,
+            })
+            .collect();
+        let catalog = self.catalog_timed(&mut timing.catalog_wait);
+        let mut records: Vec<FileRecord> = Vec::with_capacity(allowed.len());
+        for path in &allowed {
+            let Some(record) = catalog.file(path)? else { continue };
+            if (request.kinds.is_empty() || request.kinds.contains(&record.kind))
+                && request.modified_after.is_none_or(|after| record.modified >= after)
+                && request.modified_before.is_none_or(|before| record.modified <= before)
+            {
+                records.push(record);
+            }
+        }
+        records.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+        let mut ranked: Vec<FusedHit> =
+            records.iter().map(|r| FusedHit { path: r.path.clone(), page: 0, score: 0.0, semantic_only: false }).collect();
+        if request.sort != SearchSort::Relevance {
+            sort_hits(&mut ranked, request.sort, &catalog.sort_keys()?);
+        }
+        let total = ranked.len();
+        let by_path: HashMap<&str, &FileRecord> = records.iter().map(|r| (r.path.as_str(), r)).collect();
+        let mut hits = Vec::new();
+        for (row, hit) in ranked.into_iter().skip(request.offset).take(limit).enumerate() {
+            let Some(record) = by_path.get(hit.path.as_str()) else { continue };
+            let mut found = Vec::new();
+            if row < excerpt_rows {
+                let mut page = None;
+                if !date_ranges.is_empty() {
+                    for index in 0..record.page_count.clamp(0, FIELD_SNIPPET_PAGES) as usize {
+                        let Some((text, _)) = catalog.page_text_prefix(&hit.path, index, SNIPPET_READ_BYTES)? else { continue };
+                        if let Some((excerpt, highlights)) = date_snippet(&text, &date_ranges, SNIPPET_WIDTH) {
+                            found.push(Snippet { page: Some(index), text: excerpt, highlights });
+                            page = Some(index);
+                            break;
+                        }
+                    }
+                }
+                if page.is_none() {
+                    if let Some((text, _)) = catalog.page_text_prefix(&hit.path, 0, SNIPPET_READ_BYTES)? {
+                        for (text, highlights) in lead_snippet(&text, SNIPPET_WIDTH) {
+                            found.push(Snippet { page: Some(0), text, highlights });
+                        }
+                    }
+                }
+            }
+            let path = Path::new(&hit.path);
+            hits.push(SearchHit {
+                file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                folder: path.parent().map(path_key).unwrap_or_default(),
+                path: hit.path.clone(),
+                kind: record.kind,
+                size: record.size,
+                modified: record.modified,
+                page_count: record.page_count,
+                low_confidence_pages: record.low_confidence_pages,
+                ocr_pages: record.ocr_pages,
+                failed_pages: record.failed_pages,
+                semantic_only: false,
+                name_only: false,
+                score: 0.0,
+                snippets: found,
+            });
+        }
+        drop(catalog);
+        timing.total = ms(started.elapsed());
         Ok((SearchResponse { total, hits, took_ms: started.elapsed().as_millis() as u64 }, timing))
     }
 
@@ -1392,6 +1731,42 @@ impl Engine {
         })
     }
 
+    /// Copies the file inside an indexed archive that page `page` comes
+    /// from into a new folder under the system temp folder and returns its
+    /// path, for its own program to open. The copy is read-only (changes
+    /// would not reach the archive); copies older than a day are removed on
+    /// the next call.
+    pub fn extract_archive_member(&self, path: &str, page: usize) -> Result<PathBuf> {
+        let (record, pages) = {
+            let catalog = self.catalog.lock();
+            let record = catalog.file(path)?.ok_or_else(|| EngineError::new("not_indexed", path.to_string()))?;
+            let pages = catalog.pages(path)?;
+            (record, pages)
+        };
+        if record.kind != FileKind::Archive {
+            return Err(EngineError::new("member_unavailable", format!("Not an archive: {}", record.kind.as_str())));
+        }
+        let member = crate::extract::archive_member_for_page(&pages, page)
+            .ok_or_else(|| EngineError::new("member_unavailable", format!("Page {} is not from a file inside the archive", page + 1)))?;
+        if !Path::new(path).is_file() {
+            return Err(EngineError::new("file_missing", path.to_string()));
+        }
+        let root = std::env::temp_dir().join("Zoria Arşiv").join("arşivden açılan");
+        remove_old_copies(&root, Duration::from_secs(24 * 60 * 60));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = root.join(format!("{}-{nanos}", std::process::id()));
+        let file = crate::extract::extract_archive_member(Path::new(path), &member, &dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            EngineError::new("member_unavailable", format!("{e:#}"))
+        })?;
+        if let Ok(meta) = std::fs::metadata(&file) {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(true);
+            let _ = std::fs::set_permissions(&file, permissions);
+        }
+        Ok(file)
+    }
+
     /// Page `page` of an indexed PDF or image, rendered `width` px wide
     /// (clamped to 200–2400) as JPEG. Recently used pages come from an LRU
     /// cache keyed by path, page, width and the indexed mtime.
@@ -1430,6 +1805,47 @@ impl Engine {
         };
         self.page_images.lock().put(key, Arc::new(rendered.clone()));
         Ok(rendered)
+    }
+
+    /// The query's matches on one scanned page as boxes over its image (see
+    /// `PageMatches`). Only pages that were read by OCR have boxes; the
+    /// first call per page reads it again with Tesseract (seconds), later
+    /// calls with another query reuse its words.
+    pub fn page_matches(&self, path: &str, page: usize, query: &str) -> Result<PageMatches> {
+        let parsed = crate::query::parse(query);
+        let terms = query_terms(&parsed.text);
+        let none = PageMatches { page, boxes: Vec::new() };
+        let (record, source) = {
+            let catalog = self.catalog.lock();
+            let record = catalog.file(path)?.ok_or_else(|| EngineError::new("not_indexed", path.to_string()))?;
+            if !matches!(record.kind, FileKind::Pdf | FileKind::Image) || page as i64 >= record.page_count {
+                return Ok(none);
+            }
+            let source = catalog.pages(path)?.into_iter().find(|p| p.index == page).map(|p| (p.source, p.error.is_none()));
+            (record, source)
+        };
+        if terms.is_empty() || source != Some((TextSource::Ocr, true)) {
+            return Ok(none);
+        }
+        let key = (path.to_string(), page, record.modified, record.modified_subsec);
+        let cached = self.page_words.lock().get(&key).cloned();
+        let words = match cached {
+            Some(words) => words,
+            None => {
+                if !Path::new(path).is_file() {
+                    return Err(EngineError::new("file_missing", path.to_string()));
+                }
+                let words = self
+                    .extractor
+                    .page_words(Path::new(path), record.kind, page)
+                    .map_err(|e| EngineError::new("preview_unavailable", format!("{e:#}")))?;
+                let words = Arc::new(words);
+                self.page_words.lock().put(key, Arc::clone(&words));
+                words
+            }
+        };
+        let matcher = Matcher::new(&terms, &self.index.options());
+        Ok(PageMatches { page, boxes: matched_boxes(&words, &matcher) })
     }
 
     /// Per-page skew estimates of a PDF/image (deskew diagnostics).
@@ -1600,12 +2016,17 @@ impl Worker {
         if flagged {
             if let Some(receiver) = receiver {
                 let mut resume = false;
+                let mut imported: Vec<i64> = Vec::new();
                 let purges: Vec<i64> = receiver
                     .try_iter()
                     .filter_map(|job| match job {
                         Job::Purge(id) => Some(id),
                         Job::Resume => {
                             resume = true;
+                            None
+                        }
+                        Job::Imported(ids) => {
+                            imported.extend(ids);
                             None
                         }
                         _ => None,
@@ -1615,10 +2036,12 @@ impl Worker {
                     let _scan = self.scan.lock();
                     let _ = self.purge(id);
                 }
-                if resume {
-                    // The removal that cancelled this run asked for the
-                    // other folders to carry on: scan them now.
-                    let result = self.run_job(Job::Live);
+                if resume || !imported.is_empty() {
+                    // The removal or pack import that cancelled this run
+                    // asked for the other folders to carry on: scan them now
+                    // (live folders include an imported one).
+                    let job = if resume { Job::Live } else { Job::Imported(imported) };
+                    let result = self.run_job(job);
                     let flagged = self.settle(&result, Some(receiver));
                     if result.is_ok() && !flagged {
                         let result = self.run_backfill();
@@ -1685,6 +2108,15 @@ impl Worker {
             Job::Folder(id) => {
                 let Some(path) = self.catalog.lock().folder_path(id)? else { return Ok(()) };
                 self.scan_folders(&[(id, path)], None)
+            }
+            Job::Imported(ids) => {
+                let mut folders = Vec::new();
+                for id in ids {
+                    if let Some(path) = self.catalog.lock().folder_path(id)? {
+                        folders.push((id, path));
+                    }
+                }
+                self.scan_folders(&folders, None)
             }
             Job::Paths(paths) => self.update_paths(paths),
             Job::Purge(id) => self.purge(id),
@@ -1765,6 +2197,26 @@ impl Worker {
 
     /// Replaces the complete index from authoritative stored page text (no
     /// extraction or OCR), after a schema change, loss, or interrupted batch.
+    /// The document properties the catalog holds for `path`. Files
+    /// catalogued before they were kept, or imported from a pack, have them
+    /// read once from the file here; a file that is not reachable now stays
+    /// unread and is tried on the next rebuild.
+    fn stored_meta(&self, path: &str, kind: FileKind) -> DocMeta {
+        if let Ok(Some(meta)) = self.catalog.lock().meta(path) {
+            return meta;
+        }
+        if !matches!(kind, FileKind::Pdf | FileKind::Word | FileKind::Excel | FileKind::Presentation) {
+            return DocMeta::default();
+        }
+        let file = Path::new(path);
+        if !file.is_file() {
+            return DocMeta::default();
+        }
+        let meta = self.extractor.read_meta(kind, file);
+        let _ = self.catalog.lock().set_meta(path, &meta);
+        meta
+    }
+
     fn rebuild_index(&self) -> Result<()> {
         self.catalog.lock().invalidate_index()?;
         let paths = self.catalog.lock().indexed_paths()?;
@@ -1789,7 +2241,8 @@ impl Worker {
                 (catalog.file(path)?, catalog.pages(path)?)
             };
             if let Some(record) = record {
-                let document = ExtractedDocument::new(record.kind, pages);
+                let mut document = ExtractedDocument::new(record.kind, pages);
+                document.meta = self.stored_meta(path, record.kind);
                 self.index.add(&writer, path, record.modified, &document)?;
             }
             if last.elapsed() >= Duration::from_millis(200) || done + 1 == paths.len() {
@@ -1846,7 +2299,7 @@ impl Worker {
                 }
             }
             let kinds = self.folder_kinds(*folder_id)?;
-            let present = self.collect_dir(*folder_id, Path::new(folder), &kinds, &mut work)?;
+            let present = self.collect_dir(*folder_id, Path::new(folder), &kinds, &mut work, extra)?;
             let catalog = self.catalog.lock();
             for known in catalog.file_paths(*folder_id)? {
                 if !present.contains(&known) {
@@ -1896,9 +2349,11 @@ impl Worker {
         dir: &Path,
         kinds: &[FileKind],
         work: &mut Vec<WorkItem>,
+        extra: Observer,
     ) -> Result<HashSet<String>> {
         let mut present = HashSet::new();
         let mut errors = Vec::new();
+        let mut last_report = Instant::now();
         let mut walker = walkdir::WalkDir::new(dir).follow_links(false).into_iter();
         while let Some(entry) = walker.next() {
             if self.cancel.load(Ordering::Relaxed) {
@@ -1912,23 +2367,33 @@ impl Worker {
                 }
             };
             let path = entry.path();
-            let meta = match std::fs::symlink_metadata(path) {
-                Ok(meta) => meta,
-                Err(error) => {
-                    errors.push((path_key(path), error.to_string()));
-                    walker.skip_current_dir();
-                    continue;
-                }
-            };
-            if entry.depth() > 0 && is_link_or_reparse(&meta) {
-                // Junctions can look like directories to WalkDir. Prune
-                // before descent, not after a leaf has escaped the root.
+            if entry.depth() > 0 && entry.path_is_symlink() {
+                // Junctions are links too (see `is_link`): prune before
+                // descent, not after a leaf has escaped the root.
                 walker.skip_current_dir();
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                if last_report.elapsed() >= Duration::from_millis(250) {
+                    last_report = Instant::now();
+                    self.emit(|p| if p.phase == IndexPhase::Scanning { p.current = Some(path_key(path)) }, extra);
+                }
                 continue;
             }
             if !entry.file_type().is_file() || !is_selected(path, kinds) || is_temporary(path) {
                 continue;
             }
+            // The listing already carries size and times: on Windows the
+            // directory read returns them (no request per file — each one
+            // was a full round trip on a network share); elsewhere this is
+            // the same `symlink_metadata` as before.
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    errors.push((path_key(path), error.to_string()));
+                    continue;
+                }
+            };
             let (size, modified, fraction) = match file_times(&meta) {
                 Ok(stamp) => stamp,
                 Err(error) => {
@@ -1941,6 +2406,12 @@ impl Worker {
             let (current, hash) = self.current_file(path, size, modified, fraction)?;
             if !current {
                 work.push((folder_id, path.to_path_buf(), size, modified, fraction, hash));
+            }
+            let queued = work.len();
+            let mut progress = self.progress.lock();
+            if progress.phase == IndexPhase::Scanning {
+                progress.found += 1;
+                progress.queued = queued;
             }
         }
         let catalog = self.catalog.lock();
@@ -2003,7 +2474,7 @@ impl Worker {
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => {
                     let kinds = self.folder_kinds(folder_id)?;
-                    let present = self.collect_dir(folder_id, &path, &kinds, &mut work)?;
+                    let present = self.collect_dir(folder_id, &path, &kinds, &mut work, None)?;
                     for known in self.catalog.lock().paths_under(folder_id, &key)? {
                         if !present.contains(&known) {
                             vanished.push(known);
@@ -2122,19 +2593,24 @@ impl Worker {
         }, extra);
         let mut writer = self.index.writer()?;
         let throttle = Mutex::new(Instant::now() - Duration::from_secs(1));
-        let since_commit = Mutex::new(0usize);
+        // Files since the last commit, and when that commit was.
+        let since_commit = Mutex::new((0usize, None::<Instant>));
         let mutation_error = Mutex::new(None::<String>);
         let writer_lock = Mutex::new(&mut writer);
-        // Files a cancel kept from finishing (not started, OCR killed, or
-        // their embed was stopped — those keep their text, embedded=0).
+        let checked_folders = Mutex::new(HashSet::new());
+        // Files a cancel kept from finishing (not started, or OCR killed).
         let skipped = std::sync::atomic::AtomicUsize::new(0);
-        // Second progress stage: only with a model that loads (a missing
-        // model would show "0 / N" forever).
-        let semantic_on = self.embedder.as_ref().is_some_and(|e| e.usable());
-        // Files are processed by as many workers as there are OCR slots; the
-        // slots themselves (shared with every page of every file) cap
-        // Tesseract processes at max(1, cores - 1).
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(self.extractor.ocr_jobs()).build()?;
+        // Files on another computer (a share, a mapped drive) are copied
+        // here once, hashed on the way, and read from the copy.
+        let staging = Staging::for_run();
+        // As many workers as OCR slots: the slots themselves (shared with
+        // every page of every file) cap Tesseract processes at
+        // max(1, cores - 1). Network files spend most of their time waiting
+        // for the share, so a few more workers keep it busy meanwhile; the
+        // OCR slots still bound the CPU work.
+        let remote = work.iter().any(|item| is_remote(&item.1));
+        let workers = if remote { (self.extractor.ocr_jobs() + NETWORK_EXTRA_WORKERS).min(MAX_WORKERS) } else { self.extractor.ocr_jobs() };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
         pool.install(|| {
             work.into_par_iter().for_each(|(folder_id, path, size, modified, modified_subsec, known_hash)| {
                 if self.cancel.load(Ordering::Relaxed) {
@@ -2143,7 +2619,7 @@ impl Worker {
                 }
                 let key = path_key(&path);
                 let Some(root) = self.catalog.lock().folder_path(folder_id).ok().flatten() else { return };
-                match allowed_child_path(Path::new(&root), &path) {
+                match allowed_child_path_cached(Path::new(&root), &path, Some(&checked_folders)) {
                     Ok(true) => {},
                     Ok(false) => return,
                     Err(error) => {
@@ -2155,22 +2631,42 @@ impl Worker {
                 // Text/log limits are knowable from metadata. Never stream
                 // gigabytes only to have extraction reject them afterwards.
                 let oversized_text = oversized_text(&path, size);
-                let hash = if known_hash.is_some() {
-                    Ok(known_hash)
-                } else { hash_candidate(&path, size, &self.cancel) };
-                if hash.as_ref().is_err_and(is_cancelled) {
+                // One read of the file: the hash (for copies/moves) and, for
+                // a network file, the local copy that extraction reads —
+                // PDF and Office readers jump around inside a file, and each
+                // jump over the network was another round trip. A dropped
+                // share or a file held open elsewhere is tried again.
+                let read = with_retries(&self.cancel, || match staging.as_ref() {
+                    Some(staging) if is_remote(&path) && within_hash_limit(&path, size) => {
+                        staging.copy(&path, &self.cancel).map(|(staged, hash)| (Some(hash), Some(staged)))
+                    }
+                    _ => match &known_hash {
+                        Some(hash) => Ok((Some(hash.clone()), None)),
+                        None => hash_candidate(&path, size, &self.cancel).map(|hash| (hash, None)),
+                    },
+                });
+                if read.as_ref().is_err_and(is_cancelled) {
                     skipped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                let content_hash = hash.ok().flatten();
-                let reuse = self.reusable(&path, &key, content_hash.as_deref());
+                // A file that stayed unreachable is recorded with that
+                // error (it is retried on the next scan); any other read
+                // error is left to extraction, which reports it normally.
+                let unreachable = read.as_ref().err().filter(|error| transient_error(error).is_some()).map(|error| format!("{error:#}"));
+                let (content_hash, staged) = read.unwrap_or((None, None));
+                let reuse = if unreachable.is_some() { None } else { self.reusable(&path, &key, content_hash.as_deref()) };
                 // `copied` = a fully read identical file donated its pages;
                 // its chunk vectors are copied inside `store` too.
                 let (result, copied) = match reuse {
                     Some((document, source)) => (Ok(document), Some(source)),
+                    None if unreachable.is_some() => (Err(anyhow!(unreachable.clone().unwrap_or_default())), None),
                     None if oversized_text => (Err(anyhow!("Text file too large (maximum {MAX_TEXT_FILE_BYTES} bytes)")), None),
-                    None => (self.extractor.extract_cancellable(&path, &self.cancel), None),
+                    None => match &staged {
+                        Some(staged) => (staged.extract(&self.extractor, &path, &self.cancel), None),
+                        None => (self.extractor.extract_cancellable(&path, &self.cancel), None),
+                    },
                 };
+                drop(staged);
                 // A half-read file is neither indexed nor recorded as failed:
                 // it is simply not current, so the next scan picks it up.
                 if result.as_ref().is_err_and(is_cancelled) {
@@ -2178,18 +2674,10 @@ impl Worker {
                     return;
                 }
                 let mut failed = result.is_err();
-                // Stage 1 is over for this file before its (slow) embed
-                // starts: report it now, so "Metin okundu" is not held back
-                // by the embedding queue.
-                let needs_semantic = semantic_on
-                    && result
-                        .as_ref()
-                        .is_ok_and(|d| d.pages.iter().any(|p| !p.is_failed() && !p.text.trim().is_empty()));
                 {
                     let snapshot = {
                         let mut progress = self.progress.lock();
                         progress.text_done += 1;
-                        progress.embed_total += needs_semantic as usize;
                         progress.clone()
                     };
                     let mut last = throttle.lock();
@@ -2201,42 +2689,20 @@ impl Worker {
                         }
                     }
                 }
-                // This file needs a semantic index / got one in this run.
-                let mut semantic = false;
-                let mut embed_finished = false;
                 match result {
                     Ok(document) => {
-                        // Embed readable pages unless the copy already brings
-                        // chunks; a skipped/failed embed leaves embedded=0
-                        // for the backfill pass — never a file failure.
-                        let outcome = match (copied.as_ref(), &self.embedder) {
-                            (Some((_, true)), _) => EmbedOutcome::Copied, // cloned inside `store`
-                            (_, Some(embedder)) => {
-                                let started = Instant::now();
-                                let claimed = AtomicBool::new(false);
-                                EmbedOutcome::from_result(embedder.embed_document_with_progress(
-                                    &document_title(&key),
-                                    document.kind,
-                                    &document.pages,
-                                    &self.cancel,
-                                    &|chunks_done, chunks_total| {
-                                        self.scan_chunk_progress(&key, &claimed, chunks_done, chunks_total, started, &throttle, extra)
-                                    },
-                                ))
-                            }
-                            _ => EmbedOutcome::NoEmbedder,
-                        };
-                        if matches!(outcome, EmbedOutcome::Cancelled) {
-                            // The text is read and stored below (searchable
-                            // by keyword), but the run is reported cancelled
-                            // and the file waits at embedded=0 for backfill.
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                        }
+                        // The semantic index is built after the scan, by the
+                        // backfill pass (embedded=0 marks the file for it):
+                        // a scan only reads text. Embedding inline held each
+                        // worker on the model for seconds per file, so on an
+                        // office PC the share and Tesseract sat idle and
+                        // keyword search waited for the slowest stage. A copy
+                        // of an embedded file brings its vectors along.
                         let has_text = document.pages.iter().any(|p| !p.is_failed() && !p.text.trim().is_empty());
-                        let embedded = outcome.marks_embedded(has_text);
-                        semantic = semantic_on && has_text;
-                        embed_finished = semantic && matches!(outcome, EmbedOutcome::Copied | EmbedOutcome::Embedded(_));
-                        let chunks = outcome.into_chunks();
+                        let copy_from = copied
+                            .as_ref()
+                            .and_then(|(source, source_embedded)| source_embedded.then_some(source.as_str()));
+                        let embedded = copy_from.is_some() || !has_text;
                         let stats = page_stats(&document, LOW_CONFIDENCE_FLOOR);
                         let record = FileRecord {
                             path: key.clone(),
@@ -2252,17 +2718,9 @@ impl Worker {
                             content_hash,
                             ocr_language: document.ocr_language.clone(),
                         };
-                        let chunk_refs: Vec<(usize, Vec<f32>)> =
-                            chunks.iter().map(|c| (c.page, c.vector.clone())).collect();
-                        // Only an embedded donor is asked to donate its
-                        // chunks; with an unembedded one the fresh
-                        // `chunk_refs` are the file's vectors.
-                        let copy_from = copied
-                            .as_ref()
-                            .and_then(|(source, source_embedded)| source_embedded.then_some(source.as_str()));
                         // `store` re-checks the donor's content hash inside
                         // its transaction; on a refusal the file is stored
-                        // unembedded and its pages are embedded fresh below.
+                        // unembedded and the backfill embeds it.
                         // The catalog lock covers the catalog write only: the
                         // guard used to live through the whole expression, so
                         // a search waited for the Tantivy add too (163 ms on a
@@ -2270,7 +2728,14 @@ impl Worker {
                         // keeps store + add together against other workers.
                         let stored = {
                             let writer = writer_lock.lock();
-                            let cloned = self.catalog.lock().store(&record, &document.pages, &chunk_refs, copy_from, embedded, now());
+                            // One guard for both writes: a second `lock()` in
+                            // the same expression would wait on the first.
+                            let cloned = {
+                                let mut catalog = self.catalog.lock();
+                                catalog
+                                    .store(&record, &document.pages, &[], copy_from, embedded, now())
+                                    .and_then(|cloned| catalog.set_meta(&key, &document.meta).map(|()| cloned))
+                            };
                             let stored = cloned.and_then(|cloned| self.index.add(&writer, &key, modified, &document).map(|()| cloned));
                             if let Err(error) = &stored {
                                 self.index.delete_path(&writer, &key);
@@ -2285,55 +2750,12 @@ impl Worker {
                         match stored {
                             Err(_) => {
                                 // Recorded as a failure under the writer
-                                // guard above, not a pending embed.
+                                // guard above.
                                 failed = true;
-                                semantic = false;
-                                embed_finished = false;
                                 self.vectors.remove(&key);
                             }
                             Ok(cloned) => {
-                                // A refused copy means the donor changed or
-                                // vanished after `reusable` read its pages:
-                                // nothing was cloned, so embed the pages
-                                // fresh. Embedded=0 is already stored; an
-                                // embed that still yields nothing is left
-                                // for the backfill pass.
-                                let file_chunks = if cloned {
-                                    self.catalog.lock().chunks(&key).unwrap_or_default()
-                                } else if copy_from.is_some() && chunk_refs.is_empty() {
-                                    // Any failure or cancel here leaves the
-                                    // stored embedded=0 for the backfill.
-                                    let fresh = self
-                                        .embedder
-                                        .as_ref()
-                                        .filter(|_| has_text)
-                                        .map(|embedder| {
-                                            embedder.embed_document(&document_title(&key), document.kind, &document.pages, &self.cancel)
-                                        });
-                                    match fresh {
-                                        Some(Ok(vectors)) => vectors.into_iter().map(|c| (c.page, c.vector)).collect(),
-                                        Some(Err(error)) => {
-                                            if is_cancelled(&error) {
-                                                skipped.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            Vec::new()
-                                        }
-                                        None => Vec::new(),
-                                    }
-                                } else {
-                                    chunk_refs
-                                };
-                                if copy_from.is_some() {
-                                    // A refused copy is done only if the
-                                    // fresh embed above produced vectors.
-                                    embed_finished = semantic && (cloned || !file_chunks.is_empty());
-                                }
-                                if copy_from.is_some() && !cloned && !file_chunks.is_empty() {
-                                    // The refused copy wrote no chunks and
-                                    // kept embedded=0; `store_chunks` writes
-                                    // the vectors and flips the flag.
-                                    let _ = self.catalog.lock().store_chunks(&key, &file_chunks);
-                                }
+                                let file_chunks = if cloned { self.catalog.lock().chunks(&key).unwrap_or_default() } else { Vec::new() };
                                 self.vectors.set(&key, document.kind, modified, &file_chunks);
                             }
                         }
@@ -2350,14 +2772,13 @@ impl Worker {
                     }
                 }
                 let commit_now = {
-                    let mut count = since_commit.lock();
-                    *count += 1;
-                    if *count >= COMMIT_EVERY {
-                        *count = 0;
-                        true
-                    } else {
-                        false
+                    let mut state = since_commit.lock();
+                    state.0 += 1;
+                    let due = state.0 >= COMMIT_EVERY && state.1.is_none_or(|last| last.elapsed() >= COMMIT_GAP);
+                    if due {
+                        *state = (0, Some(Instant::now()));
                     }
+                    due
                 };
                 if commit_now {
                     let mut writer = writer_lock.lock();
@@ -2373,19 +2794,7 @@ impl Worker {
                     let mut progress = self.progress.lock();
                     progress.done += 1;
                     progress.failed += failed as usize;
-                    if needs_semantic && !semantic {
-                        // Its store failed: a failure, not a pending embed.
-                        progress.embed_total -= 1;
-                    }
-                    progress.embed_done += embed_finished as usize;
-                    // This file's chunk line ends with it; while another
-                    // file's chunks are shown, `current` stays that file.
-                    if progress.chunks_total.is_some() && progress.current.as_deref() == Some(key.as_str()) {
-                        progress.clear_embedding();
-                    }
-                    if progress.chunks_total.is_none() {
-                        progress.current = Some(key);
-                    }
+                    progress.current = Some(key);
                     progress.clone()
                 };
                 if last.elapsed() >= Duration::from_millis(200) || snapshot.done == snapshot.total {
@@ -2441,52 +2850,6 @@ impl Worker {
 }
 
 impl Worker {
-    /// Chunk progress of a scan-time embed, reported like the
-    /// backfill's: without it the semantic stage of a scan only moved when a
-    /// whole file finished, so one big file (256 chunks, minutes on an
-    /// office PC) held "Anlam dizini 0 / 1" and the bar still. Several files
-    /// can be inside the embedder at once — the next waits for its turn while
-    /// the previous one's last chunks run — so one file is shown at a time:
-    /// the shown one keeps reporting, a free line is taken by any file, and a
-    /// file whose first chunk just finished takes the line over (it is the
-    /// one that got the sessions); `claimed` remembers that per file.
-    #[allow(clippy::too_many_arguments)]
-    fn scan_chunk_progress(
-        &self,
-        key: &str,
-        claimed: &AtomicBool,
-        chunks_done: usize,
-        chunks_total: usize,
-        started: Instant,
-        throttle: &Mutex<Instant>,
-        extra: Observer,
-    ) {
-        if chunks_total == 0 {
-            return;
-        }
-        let first_chunk = chunks_done > 0 && !claimed.swap(true, Ordering::SeqCst);
-        let snapshot = {
-            let mut progress = self.progress.lock();
-            let shown = progress.chunks_total.is_some() && progress.current.as_deref() == Some(key);
-            if !(shown || progress.chunks_total.is_none() || first_chunk) {
-                return;
-            }
-            progress.current = Some(key.to_string());
-            progress.chunks_done = Some(chunks_done);
-            progress.chunks_total = Some(chunks_total);
-            progress.embedding_elapsed_secs = Some(started.elapsed().as_secs());
-            progress.clone()
-        };
-        let mut last = throttle.lock();
-        if last.elapsed() >= Duration::from_millis(200) || chunks_done == chunks_total {
-            *last = Instant::now();
-            (self.on_progress)(&snapshot);
-            if let Some(callback) = extra {
-                callback(&snapshot);
-            }
-        }
-    }
-
     /// Stored pages of an identical, fully read file elsewhere in the
     /// catalog (copy, move, rename) — the expensive OCR is not repeated, and
     /// when that file is already embedded its chunk vectors are copied too.
@@ -2500,10 +2863,14 @@ impl Worker {
         let language = self.extractor.ocr_language();
         let (source, embedded) = catalog.reusable_source(content_hash?, kind, key, &language).ok()??;
         let pages = catalog.pages(&source).ok()?;
+        let donor_meta = catalog.meta(&source).ok().flatten();
+        drop(catalog);
         let mut document = ExtractedDocument::new(kind, pages);
         if document.ocr_pages() > 0 {
             document.ocr_language = Some(language);
         }
+        // Identical bytes state identical properties.
+        document.meta = donor_meta.unwrap_or_else(|| self.extractor.read_meta(kind, path));
         Some((document, (source, embedded)))
     }
 
@@ -2620,48 +2987,6 @@ impl Worker {
     }
 }
 
-/// What the scan-time embed of one file produced; decides `files.embedded`
-/// ("no backfill needed"). Only a finished embed (or a file with no
-/// readable text at all) is done: a cancelled or failed embed must stay at
-/// embedded=0, or the file never enters the semantic index
-/// (`unwrap_or_default` used to turn a cancel into "nothing to embed").
-#[derive(Debug)]
-enum EmbedOutcome {
-    /// An embedded donor's chunks are cloned inside `store`.
-    Copied,
-    /// The model ran to the end. Empty = the text cleans to nothing worth
-    /// embedding (markup): done, re-embedding it is pure churn.
-    Embedded(Vec<ChunkVector>),
-    Cancelled,
-    Failed,
-    /// No model configured: text-bearing files wait for one.
-    NoEmbedder,
-}
-
-impl EmbedOutcome {
-    fn from_result(result: Result<Vec<ChunkVector>>) -> Self {
-        match result {
-            Ok(vectors) => Self::Embedded(vectors),
-            Err(error) if is_cancelled(&error) => Self::Cancelled,
-            Err(_) => Self::Failed,
-        }
-    }
-
-    fn marks_embedded(&self, has_text: bool) -> bool {
-        match self {
-            Self::Copied | Self::Embedded(_) => true,
-            Self::Cancelled | Self::Failed | Self::NoEmbedder => !has_text,
-        }
-    }
-
-    fn into_chunks(self) -> Vec<ChunkVector> {
-        match self {
-            Self::Embedded(vectors) => vectors,
-            _ => Vec::new(),
-        }
-    }
-}
-
 /// Keeps progress alive even while one blocking model call is running.
 /// Dropping the sender wakes the timer immediately; a scope also joins it
 /// when `operation` unwinds, so it cannot outlive its file or worker.
@@ -2688,16 +3013,204 @@ fn hash_candidate(path: &Path, size: i64, cancel: &AtomicBool) -> Result<Option<
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled.into());
     }
+    if !within_hash_limit(path, size) {
+        return Ok(None);
+    }
+    content_hash(path, cancel).map(Some)
+}
+
+/// Extra file workers while a run reads from another computer.
+const NETWORK_EXTRA_WORKERS: usize = 4;
+const MAX_WORKERS: usize = 16;
+/// Waits before the second and third try of a read that failed with a
+/// passing error (a dropped share, a file held open elsewhere).
+const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+
+/// Whether a file of this size is hashed at all (see `hash_candidate`):
+/// files over their kind's input limit are rejected unread.
+fn within_hash_limit(path: &Path, size: i64) -> bool {
     let limit = match FileKind::from_path(path) {
         Some(FileKind::Text | FileKind::Log) => Some(MAX_TEXT_FILE_BYTES),
         Some(FileKind::Image) => Some(MAX_IMAGE_FILE_BYTES),
         Some(FileKind::Word | FileKind::Excel | FileKind::Presentation) => Some(MAX_OFFICE_FILE_BYTES),
         _ => None,
     };
-    if limit.is_some_and(|limit| size >= 0 && size as u64 > limit) {
-        return Ok(None);
+    !limit.is_some_and(|limit| size >= 0 && size as u64 > limit)
+}
+
+/// A file on another computer: a UNC path (`\\sunucu\paylaşım\…`) or a
+/// drive letter mapped to a network share.
+#[cfg(windows)]
+fn is_remote(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => drive_is_remote(letter),
+            _ => false,
+        },
+        _ => false,
     }
-    content_hash(path, cancel).map(Some)
+}
+
+#[cfg(windows)]
+fn drive_is_remote(letter: u8) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_remote(_path: &Path) -> bool {
+    // Tests stand a folder of this name in for a network share.
+    #[cfg(test)]
+    if _path.components().any(|part| part.as_os_str() == tests::NETWORK_SHARE_STAND_IN) {
+        return true;
+    }
+    false
+}
+
+fn transient_error(error: &anyhow::Error) -> Option<&'static str> {
+    error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error()).and_then(crate::catalog::transient_code)
+}
+
+/// Runs `read` again after a passing error (see `transient_code`), up to
+/// three tries; a cancel ends the wait at once.
+fn with_retries<T>(cancel: &AtomicBool, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut waits = RETRY_WAITS.iter();
+    loop {
+        let result = read();
+        let wait = match &result {
+            Err(error) if transient_error(error).is_some() => waits.next(),
+            _ => None,
+        };
+        let Some(wait) = wait else { return result };
+        let until = Instant::now() + *wait;
+        while Instant::now() < until {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The local folder where network files are copied for reading: one per
+/// run, under a folder of this process, made on the first copy (a run
+/// with no network files leaves nothing on disk). A copy only lives while
+/// its file is read, so another process's folder that is a day old is
+/// what a crashed run left there, and is removed. Runs of this process
+/// never touch each other's folder: two can index at once.
+struct Staging {
+    dir: PathBuf,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Staging {
+    fn root() -> PathBuf {
+        std::env::temp_dir().join("zoria-arsiv-okuma")
+    }
+
+    /// `None` if no local folder can be made: files are then read in
+    /// place, as before.
+    fn for_run() -> Option<Self> {
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = Self::root();
+        let own = format!("{}", std::process::id());
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                // Another process's folder is only taken once it is stale
+                // (a second instance may be reading right now).
+                let stale = entry.metadata().and_then(|m| m.modified()).ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+                if entry.file_name().to_string_lossy() != own && stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        // Checked now so a run whose copies cannot be made reads in place.
+        std::fs::create_dir_all(&root).ok()?;
+        let dir = root.join(own).join(RUNS.fetch_add(1, Ordering::Relaxed).to_string());
+        Some(Staging { dir, next: Default::default() })
+    }
+
+    /// Copies `path` to a fresh local folder under its own name (some
+    /// readers go by the extension), hashing the bytes on the way.
+    fn copy(&self, path: &Path, cancel: &AtomicBool) -> Result<(StagedFile, String)> {
+        let name = path.file_name().ok_or_else(|| anyhow!("no file name"))?;
+        let dir = self.dir.join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
+        std::fs::create_dir_all(&dir)?;
+        let staged = StagedFile { file: dir.join(name), dir };
+        let mut source = std::fs::File::open(path)?;
+        let mut target = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&staged.file)?);
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            let count = match std::io::Read::read(&mut source, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            hasher.update(&buffer[..count]);
+            std::io::Write::write_all(&mut target, &buffer[..count])?;
+        }
+        std::io::Write::flush(&mut target)?;
+        Ok((staged, hasher.finalize().to_hex().to_string()))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        // The process folder goes with its last run (fails while another
+        // run still has copies in it).
+        if let Some(process) = self.dir.parent() {
+            let _ = std::fs::remove_dir(process);
+        }
+    }
+}
+
+/// A local copy of a network file; removed when dropped.
+struct StagedFile {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl StagedFile {
+    /// Extracts the copy; errors and page notes name the original file,
+    /// never the temporary copy.
+    fn extract(&self, extractor: &Extractor, original: &Path, cancel: &AtomicBool) -> Result<ExtractedDocument> {
+        let copy = self.file.display().to_string();
+        let original = original.display().to_string();
+        match extractor.extract_cancellable(&self.file, cancel) {
+            Ok(mut document) => {
+                for page in &mut document.pages {
+                    if let Some(error) = page.error.as_mut() {
+                        *error = error.replace(&copy, &original);
+                    }
+                }
+                Ok(document)
+            }
+            Err(error) if is_cancelled(&error) => Err(error),
+            Err(error) => Err(anyhow!(format!("{error:#}").replace(&copy, &original))),
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn content_hash(path: &Path, cancel: &AtomicBool) -> Result<String> {
@@ -2753,9 +3266,66 @@ fn is_temporary(path: &Path) -> bool {
         .map_or(false, |n| n.starts_with("~$") || n.ends_with(".tmp") || n.ends_with(".partial"))
 }
 
+/// Orders `hits` by `sort` with the catalog's (size, modified) per path.
+/// Stable: equal keys keep their relevance order.
+/// Removes the folders of archive members opened more than `age` ago; the
+/// program that opened one has long had the file.
+fn remove_old_copies(root: &Path, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > age);
+        if !old {
+            continue;
+        }
+        clear_readonly(&entry.path());
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Read-only files block folder removal on Windows.
+fn clear_readonly(dir: &Path) {
+    for file in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Ok(meta) = file.metadata() {
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(file.path(), permissions);
+            }
+        }
+    }
+}
+
+fn sort_hits(hits: &mut [FusedHit], sort: SearchSort, keys: &HashMap<String, (i64, i64)>) {
+    use std::cmp::Reverse;
+    let file_name = |path: &str| path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+    let folder = |path: &str| match path.rfind(['\\', '/']) {
+        Some(at) => path[..at].to_string(),
+        None => String::new(),
+    };
+    let size = |path: &str| keys.get(path).map_or(0, |k| k.0);
+    let modified = |path: &str| keys.get(path).map_or(0, |k| k.1);
+    match sort {
+        SearchSort::Relevance => {}
+        SearchSort::Newest => hits.sort_by_cached_key(|h| Reverse(modified(&h.path))),
+        SearchSort::Oldest => hits.sort_by_cached_key(|h| modified(&h.path)),
+        SearchSort::Largest => hits.sort_by_cached_key(|h| Reverse(size(&h.path))),
+        SearchSort::Smallest => hits.sort_by_cached_key(|h| size(&h.path)),
+        SearchSort::NameAsc => hits.sort_by_cached_key(|h| crate::turkish::collation_key(&file_name(&h.path))),
+        SearchSort::NameDesc => hits.sort_by_cached_key(|h| Reverse(crate::turkish::collation_key(&file_name(&h.path)))),
+        SearchSort::Folder => hits.sort_by_cached_key(|h| {
+            (crate::turkish::collation_key(&folder(&h.path)), crate::turkish::collation_key(&file_name(&h.path)))
+        }),
+    }
+}
+
 #[cfg(test)]
 #[path = "engine_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "pack_tests.rs"]
+mod pack_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2764,6 +3334,25 @@ pub(crate) mod tests {
     use super::*;
     use crate::index::PageHit;
     use crate::model::PageText;
+
+    /// The marks on a scanned page: every OCR word that a query term
+    /// falls in is marked (folded the way the text is), and no other.
+    #[test]
+    fn matched_boxes_mark_the_words_the_query_finds() {
+        let word = |text: &str, x: f32| WordBox { text: text.into(), x, y: 0.1, w: 0.05, h: 0.02 };
+        let words = vec![word("Kira", 0.1), word("bedeli", 0.2), word("ÖDENDİ.", 0.3), word("tarih", 0.4)];
+        let marked = |q: &str| -> Vec<String> {
+            let matcher = Matcher::new(&query_terms(q), &crate::index::SearchOptions::default());
+            matched_boxes(&words, &matcher).into_iter().map(|b| b.text).collect()
+        };
+        assert_eq!(marked("ödendi kira"), ["Kira", "ÖDENDİ."]);
+        assert_eq!(marked("bedel"), ["bedeli"]);
+        assert!(marked("fatura").is_empty());
+        assert!(matched_boxes(&[], &Matcher::new(&query_terms("kira"), &crate::index::SearchOptions::default())).is_empty());
+    }
+
+    /// A folder of this name is read like a network share (see `is_remote`).
+    pub(crate) const NETWORK_SHARE_STAND_IN: &str = "ag-paylasimi";
 
     /// Minimal DOCX (stored, uncompressed: same text length → same size).
     pub(crate) fn write_docx(path: &Path, text: &str) {
@@ -2807,7 +3396,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn request(query: &str, limit: usize, offset: usize) -> SearchRequest {
-        SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, limit, offset }
+        SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, sort: SearchSort::Relevance, limit, offset }
     }
 
     #[test]
@@ -2992,6 +3581,123 @@ pub(crate) mod tests {
         assert_eq!((first.hits.len(), first.total), (10, 35));
         let last = engine.search(&request("fatura", 10, 30)).unwrap();
         assert_eq!((last.hits.len(), last.total), (5, 35));
+    }
+
+    /// Any order but relevance sorts the whole result set, so later pages
+    /// continue it, and an export writes every result in that order.
+    #[test]
+    fn sorted_results_cover_every_match_and_export_in_that_order() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("belgeler");
+        for folder in ["a-klasör", "b-klasör"] {
+            std::fs::create_dir_all(docs.join(folder)).unwrap();
+        }
+        // (name, folder, age in days); sizes grow with the position.
+        let files = [("çizelge.txt", "a-klasör", 3u64), ("dosya10.txt", "b-klasör", 1), ("dosya2.txt", "a-klasör", 2), ("cari.txt", "b-klasör", 4)];
+        for (i, (name, folder, age)) in files.iter().enumerate() {
+            let path = docs.join(folder).join(name);
+            std::fs::write(&path, format!("kira bedeli {}", "x".repeat(i * 10))).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(86_400 * age);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        }
+        let engine = test_engine(&dir.path().join("data"));
+        engine.index_folder_blocking(docs.to_str().unwrap(), &|_| {}).unwrap();
+        let sorted = |sort: SearchSort, limit: usize, offset: usize| {
+            let mut r = request("kira", limit, offset);
+            r.sort = sort;
+            r
+        };
+        let names = |sort: SearchSort, limit: usize, offset: usize| -> Vec<String> {
+            let response = engine.search(&sorted(sort, limit, offset)).unwrap();
+            assert_eq!(response.total, 4);
+            response.hits.into_iter().map(|h| h.file_name).collect()
+        };
+        assert_eq!(names(SearchSort::NameAsc, 10, 0), ["cari.txt", "çizelge.txt", "dosya2.txt", "dosya10.txt"]);
+        assert_eq!(names(SearchSort::NameDesc, 10, 0), ["dosya10.txt", "dosya2.txt", "çizelge.txt", "cari.txt"]);
+        assert_eq!(names(SearchSort::Newest, 10, 0), ["dosya10.txt", "dosya2.txt", "çizelge.txt", "cari.txt"]);
+        assert_eq!(names(SearchSort::Oldest, 2, 0), ["cari.txt", "çizelge.txt"]);
+        assert_eq!(names(SearchSort::Oldest, 2, 2), ["dosya2.txt", "dosya10.txt"], "page 2 continues the whole order");
+        assert_eq!(names(SearchSort::Largest, 10, 0), ["cari.txt", "dosya2.txt", "dosya10.txt", "çizelge.txt"]);
+        assert_eq!(names(SearchSort::Smallest, 1, 0), ["çizelge.txt"]);
+        assert_eq!(names(SearchSort::Folder, 10, 0), ["çizelge.txt", "dosya2.txt", "cari.txt", "dosya10.txt"]);
+
+        let labels = crate::export::ExportLabels { sheet: "Sonuçlar".into(), headers: vec![], kinds: HashMap::new() };
+        let all = sorted(SearchSort::NameAsc, 1, 0);
+        let csv = dir.path().join("sonuc.csv");
+        let rows = engine.export_results(&all, crate::export::ExportFormat::Csv, &labels, &csv).unwrap();
+        assert_eq!(rows, 4, "every result, not the one-row page");
+        let text = std::fs::read_to_string(&csv).unwrap();
+        let exported: Vec<&str> = text.trim_start_matches('\u{feff}').lines().skip(1).map(|l| l.split(';').nth(1).unwrap()).collect();
+        assert_eq!(exported, ["cari.txt", "çizelge.txt", "dosya2.txt", "dosya10.txt"]);
+
+        let xlsx = dir.path().join("sonuc.xlsx");
+        assert_eq!(engine.export_results(&all, crate::export::ExportFormat::Xlsx, &labels, &xlsx).unwrap(), 4);
+        let mut book = zip::ZipArchive::new(std::fs::File::open(&xlsx).unwrap()).unwrap();
+        let mut sheet = String::new();
+        book.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut sheet).unwrap();
+        let at = |name: &str| sheet.find(name).unwrap_or_else(|| panic!("{name} not in the sheet"));
+        assert!(at("cari.txt") < at("çizelge.txt") && at("çizelge.txt") < at("dosya2.txt") && at("dosya2.txt") < at("dosya10.txt"));
+    }
+
+    #[test]
+    fn a_file_inside_an_archive_opens_from_its_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("belgeler");
+        std::fs::create_dir_all(&docs).unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(docs.join("paket.zip")).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in [("2023/not.txt", "eski demirbaş listesi"), ("2024/not.txt", "yeni demirbaş listesi")] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        std::fs::write(docs.join("düz.txt"), "demirbaş").unwrap();
+        let engine = test_engine(&dir.path().join("data"));
+        engine.index_folder_blocking(docs.to_str().unwrap(), &|_| {}).unwrap();
+        let hits = engine.search(&request("demirbaş", 5, 0)).unwrap().hits;
+        let archive = hits.iter().find(|h| h.file_name == "paket.zip").unwrap().path.clone();
+        let plain = hits.iter().find(|h| h.file_name == "düz.txt").unwrap().path.clone();
+
+        let copy = engine.extract_archive_member(&archive, 2).unwrap();
+        assert_eq!(copy.file_name().unwrap(), "not.txt");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "yeni demirbaş listesi");
+        assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
+        assert_eq!(error_code(engine.extract_archive_member(&archive, 0).unwrap_err()), Some("member_unavailable"));
+        assert_eq!(error_code(engine.extract_archive_member(&plain, 0).unwrap_err()), Some("member_unavailable"));
+        let folder = copy.parent().unwrap();
+        clear_readonly(folder);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn field_only_queries_list_files_with_the_date_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("belgeler");
+        std::fs::create_dir_all(docs.join("muhasebe")).unwrap();
+        std::fs::write(docs.join("muhasebe").join("kira-mart.txt"), "Ödeme 12 Mart 2024 tarihinde yapıldı.").unwrap();
+        std::fs::write(docs.join("not.txt"), "Toplantı 05.01.2023 günü yapıldı.").unwrap();
+        write_docx(&docs.join("teklif.docx"), "Teklif 2024-03-20 tarihine kadar geçerlidir.");
+        let engine = test_engine(&dir.path().join("data"));
+        engine.index_folder_blocking(docs.to_str().unwrap(), &|_| {}).unwrap();
+        let names = |query: &str| {
+            let mut names: Vec<String> = engine.search(&request(query, 20, 0)).unwrap().hits.into_iter().map(|h| h.file_name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("tarih:03.2024"), ["kira-mart.txt", "teklif.docx"]);
+        assert_eq!(names("tarih:2023"), ["not.txt"]);
+        assert_eq!(names("klasör:muhasebe"), ["kira-mart.txt"]);
+        assert_eq!(names("tür:word tarih:2024"), ["teklif.docx"]);
+        assert_eq!(names("tarih:2024 -ad:teklif"), ["kira-mart.txt"]);
+        assert_eq!(names("ödeme tarih:2024"), ["kira-mart.txt"], "words and fields together");
+        let march = engine.search(&request("tarih:12.03.2024", 20, 0)).unwrap();
+        assert_eq!(march.total, 1);
+        let snippet = &march.hits[0].snippets[0];
+        let units: Vec<u16> = snippet.text.encode_utf16().collect();
+        let marked: Vec<String> = snippet.highlights.iter().map(|&(a, b)| String::from_utf16(&units[a..b]).unwrap()).collect();
+        assert_eq!(marked, ["12 Mart 2024"]);
+        assert_eq!(error_code(engine.search_timed(&request("-tür:pdf", 5, 0)).unwrap_err()), Some("query_empty"));
     }
 
     /// the timed search is the search — same hits, scores,
@@ -3367,6 +4073,119 @@ pub(crate) mod tests {
 
     /// File names are searchable: an empty file (or a photo with no text)
     /// is found by its name, after the content matches, with `name_only`.
+    /// Files on a network share are read once into a local copy (hashed on
+    /// the way) and extracted from it: they are found like local files,
+    /// copies are deduplicated by that hash, failures name the share path,
+    /// and no copy is left behind.
+    #[test]
+    fn network_files_are_read_from_a_local_copy_that_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(NETWORK_SHARE_STAND_IN).join("Arşiv");
+        std::fs::create_dir_all(root.join("alt")).unwrap();
+        write_docx(&root.join("sozlesme.docx"), "kirasozlesmesi agdakibelge");
+        std::fs::copy(root.join("sozlesme.docx"), root.join("alt").join("kopya.docx")).unwrap();
+        std::fs::write(root.join("bozuk.docx"), b"this is no zip").unwrap();
+        let engine = test_engine(&dir.path().join("data"));
+        *engine.watcher.lock() = None;
+        engine.index_folder_blocking(root.to_str().unwrap(), &|_| {}).unwrap();
+        assert_eq!(engine.search(&request("agdakibelge", 20, 0)).unwrap().total, 2);
+        let failures = engine.failures(None).unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].path, key(&root.join("bozuk.docx")));
+        assert!(!failures[0].error.contains("zoria-arsiv-okuma"), "{}", failures[0].error);
+        let catalog = engine.catalog.lock();
+        let hash = |name: &Path| catalog.file(&key(name)).unwrap().unwrap().content_hash;
+        assert!(hash(&root.join("sozlesme.docx")).is_some());
+        assert_eq!(hash(&root.join("sozlesme.docx")), hash(&root.join("alt").join("kopya.docx")));
+        drop(catalog);
+        let own = Staging::root().join(std::process::id().to_string());
+        assert!(!own.exists(), "the run's copies are removed with it");
+    }
+
+    /// A dropped share or a locked file is tried again, and gives up
+    /// after the third try with the last error.
+    #[test]
+    fn passing_read_errors_are_tried_again() {
+        let cancel = AtomicBool::new(false);
+        #[cfg(windows)]
+        let code = 64;
+        #[cfg(not(windows))]
+        let code = 110;
+        let mut tries = 0;
+        let result = with_retries(&cancel, || {
+            tries += 1;
+            if tries < 2 { Err(std::io::Error::from_raw_os_error(code).into()) } else { Ok(tries) }
+        });
+        assert_eq!(result.unwrap(), 2);
+        let mut tries = 0;
+        let result: Result<()> = with_retries(&cancel, || {
+            tries += 1;
+            Err(anyhow::Error::from(std::io::Error::from_raw_os_error(code)).context("Cannot open"))
+        });
+        assert_eq!(tries, 3);
+        assert_eq!(transient_error(&result.unwrap_err()), Some("network"));
+        // Other errors are not retried.
+        let mut tries = 0;
+        let _: Result<()> = with_retries(&cancel, || {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into())
+        });
+        assert_eq!(tries, 1);
+    }
+
+    /// A file that failed with a passing error is read again by the next
+    /// scan; any other failure waits for the file to change.
+    #[test]
+    fn network_failures_are_retried_by_the_next_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("arsiv");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("not.txt");
+        std::fs::write(&file, "yenidenokunan notu").unwrap();
+        let engine = test_engine(&dir.path().join("data"));
+        *engine.watcher.lock() = None;
+        let id = engine.index_folder_blocking(root.to_str().unwrap(), &|_| {}).unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let (size, modified, fraction) = file_times(&meta).unwrap();
+        #[cfg(windows)]
+        let error = "Cannot open: Belirtilen ağ adı artık kullanılamıyor. (os error 64)";
+        #[cfg(not(windows))]
+        let error = "Cannot open: Connection timed out (os error 110)";
+        {
+            let catalog = engine.catalog.lock();
+            catalog.record_failure(id, &key(&file), size, modified, fraction, error, now()).unwrap();
+            assert!(!catalog.is_current(&key(&file), size, modified, fraction, "tur").unwrap());
+            catalog.record_failure(id, &key(&file), size, modified, fraction, "Cannot open PDF: damaged", now()).unwrap();
+            assert!(catalog.is_current(&key(&file), size, modified, fraction, "tur").unwrap());
+            catalog.record_failure(id, &key(&file), size, modified, fraction, error, now()).unwrap();
+        }
+        engine.index_folder_blocking(root.to_str().unwrap(), &|_| {}).unwrap();
+        assert_eq!(engine.search(&request("yenidenokunan", 20, 0)).unwrap().total, 1);
+        assert!(engine.failures(None).unwrap().is_empty());
+    }
+
+    /// While the folders are listed, the run reports how many files it
+    /// found and how many of them it will read.
+    #[test]
+    fn listing_counts_found_and_queued_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("arsiv");
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        for (i, path) in [root.join("1.txt"), root.join("a").join("2.txt"), root.join("a").join("b").join("3.txt")].iter().enumerate() {
+            std::fs::write(path, format!("liste notu {i}")).unwrap();
+        }
+        let engine = test_engine(&dir.path().join("data"));
+        *engine.watcher.lock() = None;
+        let seen = Mutex::new(Vec::new());
+        engine.index_folder_blocking(root.to_str().unwrap(), &|p| seen.lock().push((p.phase.clone(), p.found, p.queued))).unwrap();
+        let progress = engine.progress();
+        assert_eq!((progress.found, progress.queued), (3, 3), "{progress:?}");
+        // A rescan finds the same files and queues none.
+        engine.index_folder_blocking(root.to_str().unwrap(), &|_| {}).unwrap();
+        let progress = engine.progress();
+        assert_eq!((progress.found, progress.queued), (3, 0), "{progress:?}");
+    }
+
     /// An empty file is an empty document, never an unreadable one.
     #[test]
     fn empty_files_index_and_file_names_are_searchable() {
@@ -3921,17 +4740,7 @@ pub(crate) mod tests {
         vec![vector; batch]
     }
 
-    #[test]
-    fn only_a_finished_embed_or_a_textless_file_counts_as_embedded() {
-        assert!(EmbedOutcome::Copied.marks_embedded(true));
-        assert!(EmbedOutcome::Embedded(Vec::new()).marks_embedded(true), "markup that cleans to nothing is done");
-        for pending in [EmbedOutcome::Cancelled, EmbedOutcome::Failed, EmbedOutcome::NoEmbedder] {
-            assert!(!pending.marks_embedded(true), "{pending:?} must wait for the backfill");
-            assert!(pending.marks_embedded(false), "{pending:?}: a file without text has nothing to embed");
-        }
-    }
-
-    /// Regression (2026-10-15): "İptal" during the scan
+    /// Regression (2026-10-15): "İptal" during the semantic pass
     /// turned the cancelled embed into an empty chunk list
     /// (`unwrap_or_default`) and stored every file with embedded=1 and no
     /// chunks — the backfill never saw them again and the run reported
@@ -3961,31 +4770,24 @@ pub(crate) mod tests {
         let worker = Worker { embedder: Some(cancelling), ..engine.detached_worker() };
         let _scan = engine.scan.lock();
         let id = engine.ensure_folder(&key(&root)).unwrap();
-        let result = worker.scan_folders(&[(id, key(&root))], None);
-        assert!(result.as_ref().is_err_and(is_cancelled), "{result:?}");
+        // The scan only reads text: every file is stored, none embedded.
+        worker.scan_folders(&[(id, key(&root))], None).unwrap();
         let progress = engine.progress();
-        assert!(progress.cancelled, "the run must report cancelled: {progress:?}");
-        assert!(progress.done >= 1 && progress.done < files.len(), "the scan stops at a file boundary: {progress:?}");
-        // the two stages are told apart — text read, semantic
-        // index not done — and the files never read are counted.
-        assert_eq!(progress.text_done, progress.done, "{progress:?}");
-        assert_eq!(progress.embed_total, progress.done, "every read file has text: {progress:?}");
-        assert_eq!(progress.embed_done, 0, "no embed finished: {progress:?}");
-        assert_eq!(progress.unread, files.len() - progress.done, "{progress:?}");
-        assert_eq!(progress.pending_embed, Some(progress.done), "idle snapshot counts the pending embeds: {progress:?}");
+        assert_eq!((progress.done, progress.text_done, progress.embed_total), (files.len(), files.len(), 0), "{progress:?}");
+        assert_eq!(progress.pending_embed, Some(files.len()), "{progress:?}");
+        let result = worker.backfill_embeddings(None);
+        assert!(result.as_ref().is_err_and(is_cancelled), "{result:?}");
         {
             let catalog = engine.catalog.lock();
             let pending = catalog.unembedded_paths().unwrap();
-            let mut stored = 0;
+            assert!(!pending.is_empty(), "the cancel stops the semantic pass early");
             for file in &files {
                 let path = key(file);
-                if catalog.file(&path).unwrap().is_some() {
-                    stored += 1;
+                assert!(catalog.file(&path).unwrap().is_some(), "{path}: read text is kept (keyword search)");
+                if catalog.chunks(&path).unwrap().is_empty() {
                     assert!(pending.contains(&path), "{path}: a cancelled embed must stay embedded=0");
-                    assert!(catalog.chunks(&path).unwrap().is_empty());
                 }
             }
-            assert_eq!(stored, progress.done, "files whose text was read are kept (keyword search)");
         }
         worker.settle(&result, None);
         assert!(!cancel.load(Ordering::SeqCst));
@@ -3998,7 +4800,6 @@ pub(crate) mod tests {
         let progress = engine.progress();
         assert!(!progress.cancelled);
         assert_eq!(progress.unread, 0);
-        assert_eq!((progress.embed_done, progress.embed_total), (progress.done, progress.done), "{progress:?}");
         assert!(progress.pending_embed.is_some_and(|n| n > 0), "the cancelled files still wait: {progress:?}");
         worker.backfill_embeddings(None).unwrap();
         let progress = engine.progress();
@@ -4035,87 +4836,35 @@ pub(crate) mod tests {
         assert_eq!((progress.embed_done, progress.embed_total, progress.pending_embed), (0, 0, None), "{progress:?}");
         assert!(engine.folders().unwrap().iter().all(|f| f.pending_embed_count == 0));
 
-        // With a model: the 3 text files need (and get) a semantic index.
+        // With a model: the scan still only reads text; the 3 text files
+        // wait for the semantic pass, which counts them as its own stage.
         for i in 0..3 {
             std::fs::write(root.join(format!("not-{i}.txt")), format!("fatura notu {i} odeme yeni")).unwrap();
         }
-        // Stage 1 is reported before the embed runs: while a file embeds,
-        // its text already counts, `done` does not yet.
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let working = Arc::new(Embedder::fake({
             let progress = engine.progress.clone();
-            let seen = seen.clone();
+            let calls = calls.clone();
             move |batch| {
-                let p = progress.lock().clone();
-                seen.lock().push((p.text_done, p.done));
+                calls.lock().push(progress.lock().phase.clone());
                 Ok(unit_vectors(batch))
             }
         }));
         let worker = Worker { embedder: Some(working), ..engine.detached_worker() };
         worker.scan_folders(&[(id, key(&root))], None).unwrap();
-        let seen = seen.lock().clone();
-        assert!(!seen.is_empty() && seen.iter().all(|(text, done)| text > done), "{seen:?}");
+        assert!(calls.lock().is_empty(), "no model run during the scan");
+        let progress = engine.progress();
+        assert_eq!((progress.done, progress.text_done, progress.embed_total), (3, 3, 0), "{progress:?}");
+        assert_eq!(progress.pending_embed, Some(3));
+        worker.backfill_embeddings(None).unwrap();
+        assert!(!calls.lock().is_empty() && calls.lock().iter().all(|phase| *phase == IndexPhase::Embedding));
         let progress = engine.progress();
         assert_eq!((progress.embed_done, progress.embed_total), (3, 3), "{progress:?}");
         assert_eq!(progress.pending_embed, Some(0));
         let json = serde_json::to_value(&progress).unwrap();
-        for field in ["textDone", "embedDone", "embedTotal", "unread", "pendingEmbed"] {
+        for field in ["textDone", "embedDone", "embedTotal", "unread", "pendingEmbed", "found", "queued"] {
             assert!(json.get(field).is_some(), "{field} missing in {json}");
         }
-    }
-
-    /// a scan's embed reports the running file's chunks like
-    /// the backfill does (the semantic stage used to move only per finished
-    /// file: one big file held it at "0 / 1" for minutes), and the chunk
-    /// line is gone once the file is done.
-    #[test]
-    fn a_scan_reports_the_chunks_of_the_file_it_embeds() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("arsiv");
-        std::fs::create_dir_all(&root).unwrap();
-        let text: String = (0..900).map(|i| format!("kira sözleşmesi madde {i} ödeme günü ")).collect();
-        std::fs::write(root.join("uzun.txt"), &text).unwrap();
-        let engine = test_engine(&dir.path().join("data"));
-        *engine.watcher.lock() = None;
-        let _scan = engine.scan.lock();
-        let id = engine.ensure_folder(&key(&root)).unwrap();
-        // What the progress said while each chunk ran.
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let working = Arc::new(Embedder::fake({
-            let progress = engine.progress.clone();
-            let seen = seen.clone();
-            move |batch| {
-                let p = progress.lock().clone();
-                seen.lock().push((p.phase, p.current, p.chunks_done, p.chunks_total, p.embed_done));
-                Ok(unit_vectors(batch))
-            }
-        }));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let record = {
-            let events = events.clone();
-            move |p: &IndexProgress| events.lock().push((p.chunks_done, p.chunks_total))
-        };
-        let observer: &(dyn Fn(&IndexProgress) + Sync) = &record;
-        let worker = Worker { embedder: Some(working), ..engine.detached_worker() };
-        worker.scan_folders(&[(id, key(&root))], Some(observer)).unwrap();
-
-        let seen = seen.lock().clone();
-        let chunks = seen.len();
-        assert!(chunks >= 3, "a multi-chunk file: {chunks}");
-        let file = key(&root.join("uzun.txt"));
-        for (n, (phase, current, done, total, embed_done)) in seen.iter().enumerate() {
-            assert_eq!(*phase, IndexPhase::Indexing);
-            assert_eq!(current.as_deref(), Some(file.as_str()), "the embedding file is shown");
-            assert_eq!((*done, *total), (Some(n), Some(chunks)), "chunk {n} of {chunks}");
-            assert_eq!(*embed_done, 0, "the file is not counted before it finishes");
-        }
-        // The last chunk is always reported (not throttled).
-        assert!(events.lock().contains(&(Some(chunks), Some(chunks))), "{:?}", events.lock());
-        let progress = engine.progress();
-        assert_eq!((progress.embed_done, progress.embed_total), (1, 1));
-        assert!(progress.chunks_done.is_none() && progress.chunks_total.is_none() && progress.embedding_elapsed_secs.is_none());
-        // Same vectors as before: one per chunk, stored with the file.
-        assert_eq!(engine.catalog.lock().chunks(&file).unwrap().len(), chunks);
     }
 
     /// "Şimdi tamamla": the Embed job runs the backfill for the
@@ -4132,12 +4881,14 @@ pub(crate) mod tests {
         *engine.watcher.lock() = None;
         let _scan = engine.scan.lock();
         let id = engine.ensure_folder(&key(&root)).unwrap();
-        // Text read, every embed failed (as after a cancel): all pending.
+        // Text read, every embed failed: all pending.
         let broken = Arc::new(Embedder::fake(|_| Err(anyhow!("model busy"))));
         let worker = Worker { embedder: Some(broken), ..engine.detached_worker() };
         worker.scan_folders(&[(id, key(&root))], None).unwrap();
+        let result = worker.backfill_embeddings(None);
+        worker.settle(&result, None);
         let progress = engine.progress();
-        assert_eq!((progress.done, progress.embed_done, progress.embed_total), (4, 0, 4), "{progress:?}");
+        assert_eq!((progress.embed_done, progress.embed_total), (0, 4), "{progress:?}");
         assert_eq!(progress.pending_embed, Some(4));
         let working = Arc::new(Embedder::fake(|batch| Ok(unit_vectors(batch))));
         let worker = Worker { embedder: Some(working), ..engine.detached_worker() };

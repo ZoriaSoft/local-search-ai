@@ -18,6 +18,57 @@ pub fn turkish_lower(text: &str) -> String {
     out.nfc().collect()
 }
 
+/// Sort key for Turkish alphabetical order, case-insensitive: ç after c,
+/// ğ after g, ı before i, ö after o, ş after s, ü after u. A run of digits
+/// sorts by its value ("rapor 9" before "rapor 10"); punctuation and spaces
+/// come before letters.
+pub fn collation_key(text: &str) -> Vec<u32> {
+    const ALPHABET: &str = "abcçdefgğhıijklmnoöpqrsştuüvwxyz";
+    let lower = turkish_lower(text);
+    let mut key = Vec::with_capacity(lower.len() + 4);
+    let mut chars = lower.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            let mut digits = vec![ch];
+            while let Some(&next) = chars.peek() {
+                if !next.is_ascii_digit() {
+                    break;
+                }
+                digits.push(next);
+                chars.next();
+            }
+            let start = digits.iter().position(|d| *d != '0').unwrap_or(digits.len() - 1);
+            let significant = &digits[start..];
+            key.push(100);
+            key.push(significant.len() as u32);
+            key.extend(significant.iter().map(|d| *d as u32));
+            continue;
+        }
+        let base = match ch {
+            'â' => 'a',
+            'î' => 'i',
+            'û' => 'u',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'á' | 'à' | 'ä' => 'a',
+            'ó' | 'ò' => 'o',
+            'ú' | 'ù' => 'u',
+            'í' | 'ì' | 'ï' => 'i',
+            'ñ' => 'n',
+            other => other,
+        };
+        if let Some(index) = ALPHABET.chars().position(|a| a == base) {
+            key.push(1_000 + index as u32);
+        } else if base.is_alphanumeric() {
+            key.push(10_000 + base as u32);
+        } else if base.is_whitespace() {
+            key.push(1);
+        } else {
+            key.push(2 + (base as u32).min(90));
+        }
+    }
+    key
+}
+
 /// Search-only ASCII folding of Turkish letters (never for OCR scoring).
 pub fn ascii_fold(text: &str) -> String {
     text.chars()
@@ -103,6 +154,16 @@ mod tests {
     fn dotted_and_dotless_i_keep_turkish_meaning() {
         assert_eq!(turkish_lower("ISPARTA İSTANBUL ışık"), "ısparta istanbul ışık");
         assert_eq!(turkish_lower("SÖZLEŞMESİ"), "sözleşmesi");
+    }
+
+    #[test]
+    fn collation_follows_the_turkish_alphabet_and_number_values() {
+        let mut names = vec!["dosya10.pdf", "Şubat.pdf", "çizelge.pdf", "Ilık.pdf", "İzin.pdf", "cari.pdf", "dosya2.pdf", "saat.pdf", "dosya002.pdf", "ödeme.pdf", "Ozan.pdf"];
+        names.sort_by_cached_key(|n| collation_key(n));
+        assert_eq!(
+            names,
+            ["cari.pdf", "çizelge.pdf", "dosya2.pdf", "dosya002.pdf", "dosya10.pdf", "Ilık.pdf", "İzin.pdf", "Ozan.pdf", "ödeme.pdf", "saat.pdf", "Şubat.pdf"]
+        );
     }
 
     #[test]
