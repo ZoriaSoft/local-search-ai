@@ -135,6 +135,9 @@ pub struct Extractor {
     budget: OcrBudget,
     /// Level skewed scans before OCR (`deskew.rs`); off unless measured useful.
     deskew: bool,
+    /// OCR embedded raster images (`word/media/*`, `ppt/media/*`) inside
+    /// `.docx` and `.pptx` files when above icon-size thresholds.
+    office_image_ocr: AtomicBool,
     scratch: PathBuf,
 }
 
@@ -170,7 +173,23 @@ impl Extractor {
             Err(error) => (None, Some(format!("pdfium could not be loaded: {error}"))),
         };
         let jobs = if ocr_jobs == 0 { OcrBudget::default_capacity() } else { ocr_jobs };
-        Self { pdfium, pdfium_error, ocr: RwLock::new(OcrSetup::new(ocr)), budget: OcrBudget::new(jobs), deskew: false, scratch }
+        Self {
+            pdfium,
+            pdfium_error,
+            ocr: RwLock::new(OcrSetup::new(ocr)),
+            budget: OcrBudget::new(jobs),
+            deskew: false,
+            office_image_ocr: AtomicBool::new(true),
+            scratch,
+        }
+    }
+
+    pub fn office_image_ocr(&self) -> bool {
+        self.office_image_ocr.load(Ordering::Relaxed)
+    }
+
+    pub fn set_office_image_ocr(&self, enabled: bool) {
+        self.office_image_ocr.store(enabled, Ordering::Relaxed);
     }
 
     /// Enables skew correction of OCR input (PDF renders and image files).
@@ -296,7 +315,13 @@ impl Extractor {
                 "odt" => formats::odf(path, cancel, false)?,
                 "rtf" => formats::rtf(path, cancel)?,
                 "doc" => formats::legacy_office(path, cancel, false)?,
-                _ => docx_cancellable(path, cancel)?,
+                _ => {
+                    let mut pages = docx_cancellable(path, cancel)?;
+                    if self.office_image_ocr() {
+                        self.append_office_media_ocr(path, "word/media/", &mut pages, ocr, cancel)?;
+                    }
+                    pages
+                }
             },
             FileKind::Excel => match ext.as_str() {
                 "xls" | "ods" => formats::workbook(path, cancel)?,
@@ -305,7 +330,13 @@ impl Extractor {
             FileKind::Presentation => match ext.as_str() {
                 "odp" => formats::odf(path, cancel, true)?,
                 "ppt" => formats::legacy_office(path, cancel, true)?,
-                _ => formats::pptx(path, cancel)?,
+                _ => {
+                    let mut pages = formats::pptx(path, cancel)?;
+                    if self.office_image_ocr() {
+                        self.append_office_media_ocr(path, "ppt/media/", &mut pages, ocr, cancel)?;
+                    }
+                    pages
+                }
             },
             FileKind::Text if ext == "html" || ext == "htm" => formats::html(path, cancel)?,
             FileKind::Text | FileKind::Log => txt(path)?,
@@ -348,7 +379,87 @@ impl Extractor {
 
     fn ocr_file(&self, path: &Path, ocr: &OcrSetup, index: usize, psm: Option<u8>, cancel: &AtomicBool) -> Result<PageText> {
         let output = self.ocr_config(ocr)?.recognize_cancellable(path, psm, Some(cancel))?;
-        Ok(PageText::new(index, output.text, TextSource::Ocr, output.confidence))
+        let mut page = PageText::new(index, output.text, TextSource::Ocr, output.confidence);
+        if output.size.0 > 0 && output.size.1 > 0 {
+            page = page.with_words(ocr_output_boxes(&output.words, output.size));
+        }
+        Ok(page)
+    }
+
+    /// Reads raster images embedded inside `.docx` (`word/media/*`) or `.pptx`
+    /// (`ppt/media/*`) — e.g. scanned documents pasted into Word — skipping
+    /// tiny logos/icons (< 10 KiB or < 200×150 px). Best-effort when OCR is
+    /// unavailable so plain text extraction never fails.
+    fn append_office_media_ocr(
+        &self,
+        path: &Path,
+        media_prefix: &str,
+        pages: &mut Vec<PageText>,
+        ocr: &OcrSetup,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        const MIN_MEDIA_BYTES: u64 = 10 * 1024;
+        const MIN_W: u32 = 200;
+        const MIN_H: u32 = 150;
+        const MAX_MEDIA_IMAGES: usize = 16;
+        if self.ocr_config(ocr).is_err() {
+            return Ok(());
+        }
+        let Ok(mut archive) = open_office_zip(path, cancel) else { return Ok(()) };
+        let mut media_names: Vec<String> = Vec::new();
+        for name in archive.file_names() {
+            check_cancel(cancel)?;
+            let Ok(name) = name else { continue };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(media_prefix)
+                && matches!(
+                    Path::new(&lower).extension().and_then(|e| e.to_str()),
+                    Some("png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp")
+                )
+            {
+                media_names.push(name.into_owned());
+            }
+        }
+        media_names.sort();
+        let mut processed = 0usize;
+        for name in media_names {
+            if processed >= MAX_MEDIA_IMAGES {
+                break;
+            }
+            check_cancel(cancel)?;
+            let Ok(member) = archive.by_name(&name) else { continue };
+            if member.size() < MIN_MEDIA_BYTES || member.size() > MAX_IMAGE_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = read_bounded(member, MAX_IMAGE_FILE_BYTES as usize, Some(cancel)) else { continue };
+            let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() else {
+                continue;
+            };
+            let Ok((w, h)) = reader.into_dimensions() else { continue };
+            if w < MIN_W || h < MIN_H {
+                continue;
+            }
+            processed += 1;
+            let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("png");
+            std::fs::create_dir_all(&self.scratch)?;
+            let scratch_file = self.scratch.join(format!("office-media-{}-{}.{ext}", std::process::id(), unique()));
+            if std::fs::write(&scratch_file, &bytes).is_err() {
+                continue;
+            }
+            let _slot = self.budget.acquire();
+            let idx = pages.len();
+            let result = self.ocr_image_file(&scratch_file, ocr, cancel);
+            let _ = std::fs::remove_file(&scratch_file);
+            match result {
+                Ok(mut page) if !page.text.trim().is_empty() => {
+                    page.index = idx;
+                    pages.push(page);
+                }
+                Err(error) if is_cancelled(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Pages are walked and rendered in order on this thread (pdfium calls
@@ -510,21 +621,11 @@ impl Extractor {
         let output = ocr.recognize_with_psm(&file, psm);
         let _ = std::fs::remove_file(&file);
         let output = output?;
-        let (width, height) = match output.size {
-            (w, h) if w > 0 && h > 0 => (w as f32, h as f32),
-            _ => (image.width().max(1) as f32, image.height().max(1) as f32),
+        let size = match output.size {
+            (w, h) if w > 0 && h > 0 => (w, h),
+            _ => (image.width().max(1), image.height().max(1)),
         };
-        Ok(output
-            .words
-            .into_iter()
-            .map(|word| WordBox {
-                x: word.left as f32 / width,
-                y: word.top as f32 / height,
-                w: word.width as f32 / width,
-                h: word.height as f32 / height,
-                text: word.text,
-            })
-            .collect())
+        Ok(ocr_output_boxes(&output.words, size))
     }
 
     /// A page as the user sees it (colour, `width` px wide) for the preview:
@@ -614,6 +715,20 @@ impl Extractor {
             _ => bail!("Only PDFs and images are OCR'd"),
         }
     }
+}
+
+fn ocr_output_boxes(words: &[crate::ocr::OcrWord], size: (u32, u32)) -> Vec<WordBox> {
+    let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    words
+        .iter()
+        .map(|word| WordBox {
+            x: word.left as f32 / width,
+            y: word.top as f32 / height,
+            w: word.width as f32 / width,
+            h: word.height as f32 / height,
+            text: word.text.clone(),
+        })
+        .collect()
 }
 
 /// The pixels Tesseract gets and, when they were levelled, the PSM to use.

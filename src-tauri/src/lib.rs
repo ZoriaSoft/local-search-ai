@@ -6,15 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use arsiv_core::catalog::{FailureInfo, FolderInfo};
+use arsiv_core::catalog::{DuplicateGroup, FailureInfo, FolderInfo};
 use arsiv_core::embed::EmbedConfig;
 use arsiv_core::engine::{
     DocumentView, Engine, EngineError, EnginePaths, IndexProgress, OcrLanguageInfo, PageImage, PageMatches, SearchRequest, SearchSort,
     SearchResponse,
 };
+use arsiv_core::llm::{LlmAnswer, LlmConfig, LlmStatus, QueryTranslation};
 use arsiv_core::model::FileKind;
 use arsiv_core::pack::PackInfo;
+use arsiv_core::rerank::RerankStatus;
 use arsiv_core::schedule::FolderSchedule;
+use arsiv_core::sync::{FolderSyncMode, SharedManifest, SyncReport};
 use arsiv_core::ocr::OcrConfig;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -170,6 +173,133 @@ async fn find_folder_pack(path: String, state: State<'_, AppState>) -> Result<Op
     blocking(&state, move |engine| Ok(engine.find_folder_pack(Path::new(&path)))).await
 }
 
+/// Reads `<path>/.zoria-index/manifest.json` if an intranet delta index exists.
+#[tauri::command]
+async fn find_shared_manifest(path: String, state: State<'_, AppState>) -> Result<Option<SharedManifest>, ApiError> {
+    let path = dunce::simplified(Path::new(&path)).to_path_buf();
+    blocking(&state, move |engine| engine.find_shared_manifest(&path)).await
+}
+
+/// Adds a shared folder in read-only Subscriber mode (never walks/OCRs the share).
+#[tauri::command]
+async fn add_folder_subscriber(
+    path: String,
+    kinds: Option<Vec<String>>,
+    check_acl: bool,
+    state: State<'_, AppState>,
+) -> Result<FolderInfo, ApiError> {
+    let path = dunce::simplified(Path::new(&path)).to_string_lossy().into_owned();
+    let kinds = kinds.as_deref().map(parse_kinds).transpose()?;
+    blocking(&state, move |engine| engine.add_folder_subscriber(&path, kinds.as_deref(), check_acl)).await
+}
+
+#[tauri::command]
+async fn set_folder_sync(
+    id: i64,
+    mode: FolderSyncMode,
+    check_acl: bool,
+    state: State<'_, AppState>,
+) -> Result<FolderInfo, ApiError> {
+    blocking(&state, move |engine| engine.set_folder_sync(id, mode, check_acl)).await
+}
+
+#[tauri::command]
+async fn publish_folder_sync(id: i64, state: State<'_, AppState>) -> Result<SyncReport, ApiError> {
+    let version = state.version;
+    blocking(&state, move |engine| engine.publish_folder_sync(id, version)).await
+}
+
+#[tauri::command]
+async fn sync_folder(id: i64, state: State<'_, AppState>) -> Result<SyncReport, ApiError> {
+    blocking(&state, move |engine| engine.sync_folder(id)).await
+}
+
+#[tauri::command]
+async fn intranet_update_dir(state: State<'_, AppState>) -> Result<Option<String>, ApiError> {
+    blocking(&state, |engine| engine.intranet_update_dir()).await
+}
+
+#[tauri::command]
+async fn set_intranet_update_dir(dir: Option<String>, state: State<'_, AppState>) -> Result<Option<String>, ApiError> {
+    blocking(&state, move |engine| engine.set_intranet_update_dir(dir.as_deref())).await
+}
+
+#[tauri::command]
+async fn list_duplicates(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>, ApiError> {
+    blocking(&state, |engine| engine.duplicates()).await
+}
+
+#[tauri::command]
+async fn custom_synonyms(state: State<'_, AppState>) -> Result<String, ApiError> {
+    blocking(&state, |engine| engine.custom_synonyms()).await
+}
+
+#[tauri::command]
+async fn set_custom_synonyms(text: String, state: State<'_, AppState>) -> Result<String, ApiError> {
+    blocking(&state, move |engine| engine.set_custom_synonyms(&text)).await
+}
+
+#[tauri::command]
+async fn office_image_ocr(state: State<'_, AppState>) -> Result<bool, ApiError> {
+    blocking(&state, |engine| Ok(engine.office_image_ocr())).await
+}
+
+#[tauri::command]
+async fn set_office_image_ocr(enabled: bool, state: State<'_, AppState>) -> Result<bool, ApiError> {
+    blocking(&state, move |engine| engine.set_office_image_ocr(enabled)).await
+}
+
+#[tauri::command]
+async fn rerank_status(state: State<'_, AppState>) -> Result<RerankStatus, ApiError> {
+    blocking(&state, |engine| Ok(engine.rerank_status())).await
+}
+
+#[tauri::command]
+async fn set_reranker(
+    model_dir: Option<String>,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<RerankStatus, ApiError> {
+    blocking(&state, move |engine| engine.set_reranker(model_dir.as_deref(), enabled)).await
+}
+
+#[tauri::command]
+async fn llm_status(state: State<'_, AppState>) -> Result<LlmStatus, ApiError> {
+    blocking(&state, |engine| Ok(engine.llm_status())).await
+}
+
+#[tauri::command]
+async fn set_llm_config(config: LlmConfig, state: State<'_, AppState>) -> Result<LlmStatus, ApiError> {
+    blocking(&state, move |engine| engine.set_llm_config(config)).await
+}
+
+#[tauri::command]
+async fn summarize_document(
+    path: String,
+    lang: String,
+    state: State<'_, AppState>,
+) -> Result<LlmAnswer, ApiError> {
+    blocking(&state, move |engine| engine.summarize_document(&path, &lang)).await
+}
+
+#[tauri::command]
+async fn ask_documents(
+    paths: Vec<String>,
+    question: String,
+    lang: String,
+    state: State<'_, AppState>,
+) -> Result<LlmAnswer, ApiError> {
+    blocking(&state, move |engine| engine.ask_documents(&paths, &question, &lang)).await
+}
+
+#[tauri::command]
+async fn translate_natural_query(
+    prompt: String,
+    state: State<'_, AppState>,
+) -> Result<QueryTranslation, ApiError> {
+    blocking(&state, move |engine| engine.translate_natural_query(&prompt)).await
+}
+
 #[tauri::command]
 async fn set_folder_kinds(id: i64, kinds: Vec<String>, state: State<'_, AppState>) -> Result<FolderInfo, ApiError> {
     let kinds = parse_kinds(&kinds)?;
@@ -247,6 +377,7 @@ async fn search(request: SearchRequestInput, state: State<'_, AppState>) -> Resu
         modified_before: request.modified_before,
         min_size: request.min_size,
         max_size: request.max_size,
+        folder_id: request.folder_id,
         sort: request.sort.as_deref().and_then(SearchSort::parse).unwrap_or_default(),
         limit: request.limit,
         offset: request.offset,
@@ -272,6 +403,7 @@ async fn export_results(
         modified_before: request.modified_before,
         min_size: request.min_size,
         max_size: request.max_size,
+        folder_id: request.folder_id,
         sort: request.sort.as_deref().and_then(SearchSort::parse).unwrap_or_default(),
         limit: request.limit,
         offset: 0,
@@ -292,6 +424,8 @@ struct SearchRequestInput {
     min_size: Option<i64>,
     #[serde(default)]
     max_size: Option<i64>,
+    #[serde(default)]
+    folder_id: Option<i64>,
     #[serde(default)]
     sort: Option<String>,
 }
@@ -353,7 +487,24 @@ fn updater_error(error: impl std::fmt::Display) -> ApiError {
 }
 
 #[tauri::command]
-async fn check_update(app: AppHandle) -> Result<UpdateInfo, ApiError> {
+async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Result<UpdateInfo, ApiError> {
+    // Prefer configured intranet folder (`\\server\share\latest.json`) for
+    // air-gapped networks so we never attempt external DNS/HTTPS calls.
+    let version = state.version;
+    let intranet = blocking(&state, move |engine| {
+        let Some(dir) = engine.intranet_update_dir()? else { return Ok(None) };
+        let found = arsiv_core::sync::check_intranet_update(Path::new(&dir), version)?;
+        Ok(Some(found))
+    })
+    .await?;
+    if let Some(found) = intranet {
+        return Ok(UpdateInfo {
+            enabled: true,
+            available: found.is_some(),
+            version: found.as_ref().map(|(m, _)| m.version.clone()),
+            notes: found.and_then(|(m, _)| m.notes),
+        });
+    }
     if updater_pubkey(app.config()).is_none() {
         return Ok(UpdateInfo::default());
     }
@@ -367,10 +518,30 @@ async fn check_update(app: AppHandle) -> Result<UpdateInfo, ApiError> {
     })
 }
 
-/// Downloads, verifies (signature) and installs the pending update, then
-/// restarts. On Windows the installer runs in passive mode.
+/// Downloads/stages, verifies (signature or SHA-256) and installs the pending
+/// update, then restarts. On Windows the installer runs in passive mode.
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), ApiError> {
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), ApiError> {
+    let version = state.version;
+    let staged_intranet = blocking(&state, move |engine| {
+        let Some(dir) = engine.intranet_update_dir()? else { return Ok(None) };
+        let Some((manifest, installer)) = arsiv_core::sync::check_intranet_update(Path::new(&dir), version)? else {
+            return Err(EngineError::new("update_failed", "no update available"));
+        };
+        let scratch = std::env::temp_dir().join("Zoria Arşiv").join("update");
+        let staged = arsiv_core::sync::stage_intranet_update(&installer, &manifest.sha256, &scratch)
+            .map_err(|e| EngineError::new("update_failed", format!("{e:#}")))?;
+        Ok(Some(staged))
+    })
+    .await?;
+    if let Some(installer) = staged_intranet {
+        std::process::Command::new(&installer)
+            .arg("/S")
+            .spawn()
+            .map_err(updater_error)?;
+        app.exit(0);
+        return Ok(());
+    }
     if updater_pubkey(app.config()).is_none() {
         return Err(updater_error("updates are disabled in this build"));
     }
@@ -517,12 +688,21 @@ pub fn run() {
     builder
         .setup(|app| {
             let handle = app.handle().clone();
-            // OCR scratch renders live below it and go to Tesseract: no
-            // `\\?\` prefix (see `resource_dir`).
-            let data_dir = dunce::simplified(
-                &handle.path().app_data_dir().map_err(|e| anyhow::anyhow!("app_data_dir: {e}"))?,
-            )
-            .join("index");
+            // Portable mode: if `portable.flag` sits next to the executable,
+            // keep all catalog/index data in `<exe_dir>/data` (ideal for GPO-
+            // restricted corporate workstations).
+            let portable_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .filter(|dir| dir.join("portable.flag").is_file())
+                .map(|dir| dunce::simplified(&dir).join("data"));
+            let data_dir = match portable_dir {
+                Some(dir) => dir,
+                None => dunce::simplified(
+                    &handle.path().app_data_dir().map_err(|e| anyhow::anyhow!("app_data_dir: {e}"))?,
+                )
+                .join("index"),
+            };
             let pdfium_dir = resource_dir(&handle, "pdfium").unwrap_or_else(|| PathBuf::from("."));
             let progress_handle = handle.clone();
             let changed_handle = handle.clone();
@@ -555,6 +735,25 @@ pub fn run() {
             export_folder_pack,
             pack_info,
             find_folder_pack,
+            find_shared_manifest,
+            add_folder_subscriber,
+            set_folder_sync,
+            publish_folder_sync,
+            sync_folder,
+            intranet_update_dir,
+            set_intranet_update_dir,
+            list_duplicates,
+            custom_synonyms,
+            set_custom_synonyms,
+            office_image_ocr,
+            set_office_image_ocr,
+            rerank_status,
+            set_reranker,
+            llm_status,
+            set_llm_config,
+            summarize_document,
+            ask_documents,
+            translate_natural_query,
             set_folder_kinds,
             set_folder_schedule,
             cancel_indexing,
@@ -578,8 +777,16 @@ pub fn run() {
             reveal_path,
             third_party_notices,
         ])
-        .run(context)
-        .expect("zoria-arsiv crashed");
+        .build(context)
+        .expect("zoria-arsiv failed to build")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.engine.stop_llm();
+                }
+                Engine::cleanup_archive_temp_copies();
+            }
+        });
 }
 
 #[cfg(test)]

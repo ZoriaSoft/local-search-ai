@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { Backend } from "../api/client";
 import { toApiError } from "../api/client";
-import type { FileKind, PackInfo } from "../api/types";
+import type { FileKind, PackInfo, SharedManifest } from "../api/types";
 import { DEFAULT_KINDS } from "../api/types";
 import { t } from "../i18n";
 import { formatCount, formatDate, formatDateTime } from "../lib/format";
@@ -11,20 +11,23 @@ import { KindPicker } from "./KindPicker";
 interface Props {
   backend: Backend;
   paths: string[];
-  /** `packs`: folder path → index pack file to start from (only folders that use one). */
-  onConfirm: (kinds: FileKind[], packs: Record<string, string>) => void;
+  /** `packs`: folder path → index pack file to start from; `subscribers`: folder path → checkAcl. */
+  onConfirm: (kinds: FileKind[], packs: Record<string, string>, subscribers: Record<string, boolean>) => void;
   onCancel: () => void;
 }
 
 /**
  * Shown after folders are picked: which file kinds to index (all but .log by
- * default) and, when a ready index exists for the folder (saved inside it, or
- * chosen by the user), whether to start from it instead of reading every file.
+ * default), whether to follow a shared `.zoria-index` delta feed (Subscriber
+ * mode), or whether to start from a one-time `.zarsiv` pack.
  */
 export function AddFolderDialog({ backend, paths, onConfirm, onCancel }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [kinds, setKinds] = useState<FileKind[]>(DEFAULT_KINDS);
   const [packs, setPacks] = useState<Record<string, PackInfo>>({});
+  const [manifests, setManifests] = useState<Record<string, SharedManifest>>({});
+  const [subscribe, setSubscribe] = useState(true);
+  const [checkAcl, setCheckAcl] = useState(false);
   const [chosen, setChosen] = useState(false);
   const [usePacks, setUsePacks] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -35,10 +38,16 @@ export function AddFolderDialog({ backend, paths, onConfirm, onCancel }: Props) 
     return () => element?.close();
   }, []);
 
-  // A pack saved inside a picked folder is found without asking.
+  // A shared delta manifest or a single-file pack inside a picked folder is found without asking.
   useEffect(() => {
     let alive = true;
     for (const path of paths) {
+      backend
+        .findSharedManifest(path)
+        .then((manifest) => {
+          if (alive && manifest) setManifests((current) => (path in current ? current : { ...current, [path]: manifest }));
+        })
+        .catch(() => {});
       backend
         .findFolderPack(path)
         .then((pack) => {
@@ -52,7 +61,8 @@ export function AddFolderDialog({ backend, paths, onConfirm, onCancel }: Props) 
   }, [backend, paths]);
 
   const single = paths.length === 1 ? paths[0] : undefined;
-  const found = paths.filter((path) => packs[path]);
+  const manifestPaths = paths.filter((path) => manifests[path]);
+  const found = paths.filter((path) => packs[path] && !(subscribe && manifests[path]));
 
   const choose = async () => {
     if (single === undefined) return;
@@ -71,9 +81,15 @@ export function AddFolderDialog({ backend, paths, onConfirm, onCancel }: Props) 
 
   const confirm = () => {
     if (kinds.length === 0) return;
-    const selected: Record<string, string> = {};
-    if (usePacks) for (const path of found) selected[path] = packs[path]!.path;
-    onConfirm(kinds, selected);
+    const selectedPacks: Record<string, string> = {};
+    const selectedSubscribers: Record<string, boolean> = {};
+    if (subscribe) {
+      for (const path of manifestPaths) selectedSubscribers[path] = checkAcl;
+    }
+    if (usePacks) {
+      for (const path of found) selectedPacks[path] = packs[path]!.path;
+    }
+    onConfirm(kinds, selectedPacks, selectedSubscribers);
   };
 
   return (
@@ -101,6 +117,30 @@ export function AddFolderDialog({ backend, paths, onConfirm, onCancel }: Props) 
             </li>
           ))}
         </ul>
+        {manifestPaths.length > 0 && (
+          <div className="pack-choice">
+            <label>
+              <input type="checkbox" checked={subscribe} onChange={(e) => setSubscribe(e.target.checked)} />
+              <span>
+                <strong>{t.sync.subscribeChoice}</strong>
+                {manifestPaths.map((path) => {
+                  const m = manifests[path]!;
+                  return (
+                    <span key={path} className="pack-note">
+                      {t.sync.foundManifest(m.revision, formatCount(m.fileCount), m.publisher)}
+                    </span>
+                  );
+                })}
+              </span>
+            </label>
+            {subscribe && (
+              <label style={{ marginTop: 8 }}>
+                <input type="checkbox" checked={checkAcl} onChange={(e) => setCheckAcl(e.target.checked)} />
+                <span className="pack-note">{t.sync.aclCheck}</span>
+              </label>
+            )}
+          </div>
+        )}
         {found.length > 0 ? (
           <div className="pack-choice">
             <label>

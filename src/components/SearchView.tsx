@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 
 import type { Backend } from "../api/client";
-import type { ApiError, ExportFormat, FileKind, SearchHit, SearchSort } from "../api/types";
+import { toApiError } from "../api/client";
+import type { ApiError, ExportFormat, FileKind, FolderInfo, LlmAnswer, SearchHit, SearchSort } from "../api/types";
 import { FILE_KINDS, SEARCH_SORTS } from "../api/types";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 import { formatCount, formatDate } from "../lib/format";
+import { clearedFilters, hasActiveFilters } from "../lib/filters";
 import { nameRanges } from "../lib/nameRanges";
 import type { IndexRevision } from "../lib/indexRevision";
 import { Highlighted } from "./Highlighted";
@@ -25,6 +27,12 @@ interface Props {
   onRange: (range: DateRange) => void;
   size: SizeRange;
   onSize: (size: SizeRange) => void;
+  folders: FolderInfo[];
+  folderId: number | null;
+  onFolderId: (id: number | null) => void;
+  onRefineQuery: (extraTerm: string) => void;
+  onApplyQuery: (nextQuery: string) => void;
+  llmReady: boolean;
   sort: SearchSort;
   onSort: (sort: SearchSort) => void;
   onExport: (format: ExportFormat) => void;
@@ -97,9 +105,27 @@ function ExportMenu({ onExport, busy }: { onExport: (format: ExportFormat) => vo
 }
 
 export function SearchView(props: Props) {
-  const { backend, query, kinds, onKinds, range, onRange, size, onSize, hits, total, tookMs, loading, error, selected } = props;
-  const filtersActive = kinds.length > 0 || range !== "all" || size !== "all";
+  const { backend, query, kinds, onKinds, range, onRange, size, onSize, folders, folderId, onFolderId, llmReady, hits, total, tookMs, loading, error, selected } = props;
+  const [refineText, setRefineText] = useState("");
+  // Optional M4B local LLM controls (only rendered when llmReady is true).
+  const [naturalOpen, setNaturalOpen] = useState(false);
+  const [naturalText, setNaturalText] = useState("");
+  const [naturalResult, setNaturalResult] = useState<string | null>(null);
+  const [naturalBusy, setNaturalBusy] = useState(false);
+  const [aiSelected, setAiSelected] = useState<string[]>([]);
+  const [multiQuestion, setMultiQuestion] = useState("");
+  const [multiBusy, setMultiBusy] = useState(false);
+  const [multiAnswer, setMultiAnswer] = useState<LlmAnswer | null>(null);
+  const filtersActive = hasActiveFilters({ kinds, range, size, folderId });
   const hasMore = total > hits.length;
+
+  const toggleAiSelect = (path: string) => {
+    setAiSelected((current) => {
+      if (current.includes(path)) return current.filter((p) => p !== path);
+      if (current.length >= 5) return current;
+      return [...current, path];
+    });
+  };
 
   let body: React.ReactNode;
   if (error) {
@@ -154,8 +180,11 @@ export function SearchView(props: Props) {
             <button
               className="btn"
               onClick={() => {
-                onKinds([]);
-                onRange("all");
+                const reset = clearedFilters();
+                onKinds(reset.kinds);
+                onRange(reset.range);
+                onSize(reset.size);
+                onFolderId(reset.folderId);
               }}
             >
               {t.empty.clearFilters}
@@ -178,6 +207,17 @@ export function SearchView(props: Props) {
               onClick={() => props.onSelect(hit.path)}
               onDoubleClick={() => props.onOpen(hit.path)}
             >
+              {llmReady && (
+                <input
+                  type="checkbox"
+                  className="hit-check"
+                  title={t.ai.selectForAi}
+                  aria-label={t.ai.selectForAi}
+                  checked={aiSelected.includes(hit.path)}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleAiSelect(hit.path)}
+                />
+              )}
               <KindTile kind={hit.kind} />
               <div className="hit-main">
                 <div className="hit-name" title={hit.fileName}>
@@ -193,6 +233,9 @@ export function SearchView(props: Props) {
                   </p>
                 ))}
                 <div className="tags">
+                  {(hit.hitCount ?? 0) > 0 && (
+                    <span className="tag">{t.search.hitSummary(hit.hitCount ?? 0, hit.matchedPages ?? 1)}</span>
+                  )}
                   {hit.nameOnly && (
                     <span className="tag info" title={t.search.nameOnlyHelp}>
                       {t.search.nameOnly}
@@ -267,6 +310,22 @@ export function SearchView(props: Props) {
             ))}
           </select>
         </label>
+        {folders.length > 1 && (
+          <label className="select">
+            <span>{t.filters.folder}</span>
+            <select
+              value={folderId === null ? "" : String(folderId)}
+              onChange={(e) => onFolderId(e.target.value ? Number(e.target.value) : null)}
+            >
+              <option value="">{t.filters.allFolders}</option>
+              {folders.map((f) => (
+                <option key={f.id} value={String(f.id)}>
+                  {f.path.split(/[\\/]/).filter(Boolean).pop() ?? f.path}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="select">
           <span>{t.filters.sort}</span>
           <select value={props.sort} onChange={(e) => props.onSort(e.target.value as SearchSort)}>
@@ -283,8 +342,155 @@ export function SearchView(props: Props) {
             {t.search.showing(hits.length, total)} · {t.search.took(tookMs)}
           </span>
         )}
+        {query.trim() && !error && total > 0 && (
+          <form
+            className="refine-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const term = refineText.trim();
+              if (!term) return;
+              props.onRefineQuery(term);
+              setRefineText("");
+            }}
+          >
+            <input
+              type="search"
+              className="refine-input"
+              value={refineText}
+              onChange={(e) => setRefineText(e.target.value)}
+              placeholder={t.search.refinePlaceholder}
+              aria-label={t.search.refinePlaceholder}
+            />
+            <button type="submit" className="btn small" disabled={!refineText.trim()}>
+              {t.search.refineButton}
+            </button>
+          </form>
+        )}
+        {llmReady && (
+          <button
+            type="button"
+            className="btn small"
+            aria-pressed={naturalOpen}
+            onClick={() => setNaturalOpen((v) => !v)}
+          >
+            {t.ai.naturalToggle}
+          </button>
+        )}
         {query.trim() && !error && total > 0 && <ExportMenu onExport={props.onExport} busy={props.exporting} />}
       </div>
+      {llmReady && naturalOpen && (
+        <div className="ai-bar">
+          <form
+            style={{ display: "flex", gap: 8, flex: "1 1 320px", flexWrap: "wrap", alignItems: "center" }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const prompt = naturalText.trim();
+              if (!prompt || naturalBusy) return;
+              setNaturalBusy(true);
+              setNaturalResult(null);
+              void backend
+                .translateNaturalQuery(prompt)
+                .then((res) => setNaturalResult(res.query))
+                .catch((err: unknown) => props.onError(toApiError(err).message || t.errors[toApiError(err).code]))
+                .finally(() => setNaturalBusy(false));
+            }}
+          >
+            <input
+              type="text"
+              className="ai-input"
+              value={naturalText}
+              onChange={(e) => setNaturalText(e.target.value)}
+              placeholder={t.ai.naturalPlaceholder}
+              disabled={naturalBusy}
+            />
+            <button type="submit" className="btn small primary" disabled={naturalBusy || !naturalText.trim()}>
+              {naturalBusy ? t.ai.naturalConverting : t.ai.naturalConvert}
+            </button>
+          </form>
+          {naturalResult && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <code>{naturalResult}</code>
+              <button
+                type="button"
+                className="btn small primary"
+                onClick={() => {
+                  props.onApplyQuery(naturalResult);
+                  setNaturalResult(null);
+                  setNaturalOpen(false);
+                }}
+              >
+                {t.ai.naturalApply}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {llmReady && aiSelected.length > 0 && (
+        <div className="ai-bar">
+          <strong style={{ fontSize: 12.5 }}>{t.ai.askSelected(aiSelected.length)}</strong>
+          <form
+            style={{ display: "flex", gap: 8, flex: "1 1 280px", flexWrap: "wrap", alignItems: "center" }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const q = multiQuestion.trim();
+              if (!q || multiBusy) return;
+              setMultiBusy(true);
+              void backend
+                .askDocuments(aiSelected, q, language)
+                .then((ans) => setMultiAnswer(ans))
+                .catch((err: unknown) => props.onError(toApiError(err).message || t.errors[toApiError(err).code]))
+                .finally(() => setMultiBusy(false));
+            }}
+          >
+            <input
+              type="text"
+              className="ai-input"
+              value={multiQuestion}
+              onChange={(e) => setMultiQuestion(e.target.value)}
+              placeholder={t.ai.askSelectedPlaceholder}
+              disabled={multiBusy}
+            />
+            <button type="submit" className="btn small primary" disabled={multiBusy || !multiQuestion.trim()}>
+              {multiBusy ? t.ai.asking : t.ai.askButton}
+            </button>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                setAiSelected([]);
+                setMultiAnswer(null);
+              }}
+            >
+              {t.ai.clearSelected}
+            </button>
+          </form>
+        </div>
+      )}
+      {multiAnswer && (
+        <div className="ai-drawer" role="region" aria-live="polite">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span className="muted">{t.ai.meta(multiAnswer.model, multiAnswer.tookMs)}</span>
+            <button className="btn small" onClick={() => setMultiAnswer(null)}>
+              {t.close}
+            </button>
+          </div>
+          <p className="ai-answer">{multiAnswer.text}</p>
+          {multiAnswer.citations.length > 0 && (
+            <div className="ai-citations">
+              {multiAnswer.citations.map((c, idx) => (
+                <button
+                  key={`${c.path}-${c.page}-${idx}`}
+                  type="button"
+                  className="tag info link"
+                  onClick={() => props.onSelect(c.path)}
+                >
+                  {c.fileName} · {t.search.pageOf(c.page)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="split">
         <section className="results-pane" aria-label={t.search.resultsLabel}>
           {body}
@@ -294,6 +500,7 @@ export function SearchView(props: Props) {
           path={selected && hits.some((h) => h.path === selected) ? selected : null}
           query={query}
           indexRevision={props.indexRevision}
+          llmReady={llmReady}
           onError={props.onError}
         />
       </div>

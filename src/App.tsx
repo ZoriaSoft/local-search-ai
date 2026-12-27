@@ -59,6 +59,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
   const [kinds, setKinds] = useState<FileKind[]>([]);
   const [range, setRange] = useState<DateRange>("all");
   const [size, setSize] = useState<SizeRange>("all");
+  const [folderId, setFolderId] = useState<number | null>(null);
   const [sort, setSort] = useState<SearchSort>("relevance");
   const [exporting, setExporting] = useState(false);
   const [history, setHistory] = useState<SearchHistory>(loadHistory);
@@ -73,6 +74,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
   const [announce, setAnnounce] = useState("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [installing, setInstalling] = useState(false);
+  const [llmReady, setLlmReady] = useState(false);
   // Folder picked, waiting for the file-kind choice.
   // Picked folders waiting for the file-kind choice, then the ones being added.
   const [pendingFolders, setPendingFolders] = useState<string[] | null>(null);
@@ -100,6 +102,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
       () => { if (current()) setFoldersLoaded(true); },
     );
     backend.listFailures(null).then((value) => { if (current()) setFailures(value); }, () => {});
+    backend.llmStatus().then((st) => { if (current()) setLlmReady(st.ready); }, () => {});
   }, [backend]);
 
   const runSearch = useCallback(
@@ -116,7 +119,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
       setLoading(true);
       try {
         const response = await backend.search({
-          query: text, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), sort, limit: PAGE, offset,
+          query: text, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), folderId, sort, limit: PAGE, offset,
         });
         if (id !== searchId.current || !indexRevision.isCurrent()) return;
         setError(null);
@@ -141,7 +144,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         if (id === searchId.current && indexRevision.isCurrent()) setLoading(false);
       }
     },
-    [backend, kinds, range, size, sort, indexRevision],
+    [backend, kinds, range, size, folderId, sort, indexRevision],
   );
 
   const updateHistory = useCallback((change: (current: SearchHistory) => SearchHistory) => {
@@ -166,7 +169,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
     try {
       const result = await backend.exportResults(
         {
-          query: submitted, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), sort,
+          query: submitted, kinds, modifiedAfter: rangeStart(range), modifiedBefore: null, ...sizeBounds(size), folderId, sort,
           limit: 1_000_000, offset: 0,
         },
         format,
@@ -249,16 +252,25 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
     if (paths.length > 0) setPendingFolders(paths);
   };
 
-  const addFolders = async (paths: string[], kinds: FileKind[], packs: Record<string, string>) => {
+  const addFolders = async (
+    paths: string[],
+    kinds: FileKind[],
+    packs: Record<string, string>,
+    subscribers: Record<string, boolean>,
+  ) => {
     setPendingFolders(null);
     // The rows show at once on the Klasörler page, where reading progress lives.
     setAdding(paths);
-    setImporting(paths.filter((path) => packs[path]));
+    setImporting(paths.filter((path) => packs[path] || path in subscribers));
     setView("folders");
     const skipped: { path: string; message: string }[] = [];
     for (const path of paths) {
       try {
-        await backend.addFolder(path, kinds, packs[path] ?? null);
+        if (path in subscribers) {
+          await backend.addFolderSubscriber(path, kinds, Boolean(subscribers[path]));
+        } else {
+          await backend.addFolder(path, kinds, packs[path] ?? null);
+        }
       } catch (e) {
         skipped.push({ path, message: t.errors[toApiError(e).code] });
       }
@@ -388,6 +400,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         backend={backend}
         onLanguage={switchLanguage}
         onError={setToast}
+        onAiChanged={refreshMeta}
         indexDone={progress.done}
         busy={busy}
       />
@@ -418,6 +431,21 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         onRange={setRange}
         size={size}
         onSize={setSize}
+        folders={folders}
+        folderId={folderId}
+        onFolderId={setFolderId}
+        onRefineQuery={(extraTerm) => {
+          const base = submitted.trim();
+          const wrapped = base.includes(" ") && !base.startsWith("(") ? `(${base})` : base;
+          const next = `${wrapped} VE ${extraTerm}`;
+          setQuery(next);
+          setSubmitted(next);
+        }}
+        onApplyQuery={(next) => {
+          setQuery(next);
+          setSubmitted(next);
+        }}
+        llmReady={llmReady}
         sort={sort}
         onSort={setSort}
         onExport={(format) => void exportResults(format)}
@@ -509,7 +537,7 @@ export function App({ initialView = "search", onLanguage }: AppProps) {
         <AddFolderDialog
           backend={backend}
           paths={pendingFolders}
-          onConfirm={(kinds, packs) => void addFolders(pendingFolders, kinds, packs)}
+          onConfirm={(kinds, packs, subscribers) => void addFolders(pendingFolders, kinds, packs, subscribers)}
           onCancel={() => setPendingFolders(null)}
         />
       )}

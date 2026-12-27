@@ -16,17 +16,21 @@ use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, N
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::catalog::{display_path, is_within, normalize_folder, Catalog, FailureInfo, FileRecord, FolderInfo};
+use crate::catalog::{display_path, is_within, normalize_folder, Catalog, DuplicateGroup, FailureInfo, FileRecord, FolderInfo};
 use crate::embed::{document_title, EmbedConfig, Embedder};
 use crate::extract::{Extractor, MAX_IMAGE_FILE_BYTES, MAX_OFFICE_FILE_BYTES, MAX_TEXT_FILE_BYTES};
 use crate::index::{
-    date_snippet, lead_snippet, page_stats, query_terms, quoted_phrases, terms_present, snippets, utf16_ranges, Matcher, SearchFilter, SearchIndex, SearchOptions,
-    SearchResults,
+    compile_safe_regex, date_snippet, lead_snippet, page_stats, query_terms, quoted_phrases,
+    set_custom_synonyms, snippets, terms_present, utf16_ranges, Matcher, SearchFilter, SearchIndex,
+    SearchOptions, SearchResults,
 };
+use crate::llm::{LlmAnswer, LlmConfig, LlmManager, LlmSourceChunk, LlmStatus, QueryTranslation};
 use crate::model::{is_low_confidence, DocMeta, ExtractedDocument, FileKind, TextSource, WordBox};
 use crate::query::{FieldFilter, QueryConstraints};
 use crate::ocr::{is_cancelled, Cancelled, OcrConfig};
+use crate::rerank::{rerank_candidates, RerankStatus, Reranker, DEFAULT_RERANK_TOP_K};
 use crate::schedule::{local_now, local_to_unix, FolderSchedule};
+use crate::sync::{FolderSyncMode, SharedManifest, SyncReport};
 use crate::vectors::{
     fuse, idf_coverage, is_code_query, short_text_adjusted, term_weights, FusedHit, HybridOptions, VectorIndex,
 };
@@ -182,6 +186,11 @@ pub struct SearchHit {
     pub semantic_only: bool,
     /// Found only by its file name (no page text matched).
     pub name_only: bool,
+    /// Total matched occurrences across scanned pages of this file (0 when
+    /// semantic-only, name-only or beyond export excerpt cap).
+    pub hit_count: usize,
+    /// Number of pages containing at least one match.
+    pub matched_pages: usize,
     pub score: f32,
     pub snippets: Vec<Snippet>,
 }
@@ -263,6 +272,8 @@ pub struct SearchRequest {
     /// File size bounds in bytes (inclusive); `None` = unbounded.
     pub min_size: Option<i64>,
     pub max_size: Option<i64>,
+    /// Optional registered folder ID to scope search to a single folder.
+    pub folder_id: Option<i64>,
     pub sort: SearchSort,
     pub limit: usize,
     pub offset: usize,
@@ -353,7 +364,7 @@ impl EngineError {
             EngineError::Coded { code, .. } => code,
         }
     }
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> anyhow::Error {
         EngineError::Coded { code, message: message.into() }.into()
     }
 }
@@ -365,6 +376,22 @@ impl EngineError {
 pub const OCR_LANGUAGES: &[&str] = &["tur", "eng", "tur+eng"];
 /// Catalog setting holding the chosen document language.
 const OCR_LANGUAGE_SETTING: &str = "ocr_language";
+/// Catalog setting holding an optional intranet folder for offline updates.
+const INTRANET_UPDATE_DIR_SETTING: &str = "intranet_update_dir";
+/// Catalog setting holding user/institution synonym lines (`a = b, c`).
+const CUSTOM_SYNONYMS_SETTING: &str = "custom_synonyms";
+/// Catalog setting toggling OCR on embedded images inside DOCX/PPTX (`"1"` / `"0"`).
+const OFFICE_IMAGE_OCR_SETTING: &str = "office_image_ocr";
+/// Optional local/intranet folder containing an ONNX cross-encoder reranker.
+const RERANKER_DIR_SETTING: &str = "reranker_dir";
+/// `"1"` enables optional cross-encoder reranking when a model folder is configured.
+const RERANKER_ENABLED_SETTING: &str = "reranker_enabled";
+/// Optional local `llama-server` executable path for offline 1.5B–2B GGUF AI.
+const LLM_SERVER_PATH_SETTING: &str = "llm_server_path";
+/// Optional local or intranet `.gguf` model path.
+const LLM_MODEL_PATH_SETTING: &str = "llm_model_path";
+/// How often the scheduler polls subscriber folders' `manifest.json` (~1 KB).
+const SYNC_POLL_SECS: i64 = 15 * 60;
 
 /// The document-language setting as the UI shows it.
 #[derive(Clone, Debug, Serialize)]
@@ -413,6 +440,12 @@ enum Job {
     /// Scan every folder again after a removal stopped a run. Like `Purge`,
     /// never discarded by the cancel that removal caused.
     Resume,
+    /// Pull new deltas from `.zoria-index/manifest.json` for one subscriber folder.
+    Sync(i64),
+    /// Pull new deltas for every subscriber folder.
+    SyncAll,
+    /// Publish base/delta pack for one publisher folder.
+    Publish(i64),
     /// Tests: answered once every job queued before it has run (or dropped
     /// by a cancel, which drops the sender).
     #[cfg(test)]
@@ -430,6 +463,8 @@ pub struct Engine {
     extractor: Arc<Extractor>,
     embedder: Option<Arc<Embedder>>,
     vectors: Arc<VectorIndex>,
+    reranker: Arc<Reranker>,
+    llm: Arc<LlmManager>,
     hybrid: parking_lot::RwLock<HybridOptions>,
     progress: Arc<Mutex<IndexProgress>>,
     jobs: Sender<Job>,
@@ -457,6 +492,8 @@ pub struct Engine {
     page_words: Mutex<lru::LruCache<PageWordsKey, Arc<Vec<WordBox>>>>,
     /// The timed run the scheduler started, until it ends or its window closes.
     timed: Mutex<Option<TimedRun>>,
+    /// Unix time subscriber folders were last polled by the scheduler.
+    last_sync_poll: Mutex<i64>,
 }
 
 /// How often the scheduler looks at the clock.
@@ -481,6 +518,25 @@ impl Ready {
         *self.done.lock() = true;
         self.signal.notify_all();
     }
+}
+
+/// Counts total matched spans and distinct matched pages for a search hit
+/// (bounded to the first 64 pages so huge PDFs stay fast on the result list).
+fn count_doc_matches(catalog: &Catalog, path: &str, page_count: i64, matcher: &Matcher) -> (usize, usize) {
+    const MAX_COUNT_PAGES: usize = 64;
+    let pages = page_count.clamp(0, MAX_COUNT_PAGES as i64) as usize;
+    let mut hits = 0usize;
+    let mut matched_pages = 0usize;
+    for index in 0..pages {
+        if let Ok(Some((text, _))) = catalog.page_text_prefix(path, index, SNIPPET_READ_BYTES) {
+            let count = matcher.page_ranges(&text).len();
+            if count > 0 {
+                hits += count;
+                matched_pages += 1;
+            }
+        }
+    }
+    (hits, matched_pages)
 }
 
 fn now() -> i64 {
@@ -528,7 +584,10 @@ fn allowed_child_path(root: &Path, path: &Path) -> std::io::Result<bool> {
 /// Without it every file cost one request per folder level — on a network
 /// share, tens of round trips per file before a byte was read.
 fn allowed_child_path_cached(root: &Path, path: &Path, checked: Option<&Mutex<HashSet<PathBuf>>>) -> std::io::Result<bool> {
-    if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+    if path.components().any(|part| {
+        matches!(part, std::path::Component::ParentDir)
+            || matches!(part, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(crate::sync::SHARED_INDEX_DIR))
+    }) {
         return Ok(false);
     }
     let root_key = normalize_folder(&path_key(root));
@@ -596,12 +655,40 @@ impl Engine {
             paths.ocr_jobs,
         )
         .with_deskew(paths.deskew));
+        if let Some(flag) = catalog.lock().setting(OFFICE_IMAGE_OCR_SETTING)? {
+            extractor.set_office_image_ocr(flag != "0" && !flag.eq_ignore_ascii_case("false"));
+        }
         let progress = Arc::new(Mutex::new(IndexProgress {
             started_at: None,
             ..IndexProgress::start(IndexPhase::Idle, false)
         }));
         let (jobs, receiver) = channel();
-        let embedder = paths.embed.map(|config| Arc::new(Embedder::new(config)));
+        let embedder = paths.embed.as_ref().map(|config| Arc::new(Embedder::new(config.clone())));
+        let ort_runtime = paths
+            .embed
+            .as_ref()
+            .map(|c| c.runtime.clone())
+            .unwrap_or_default();
+        let (reranker, llm) = {
+            let cat = catalog.lock();
+            let rerank_dir = cat
+                .setting(RERANKER_DIR_SETTING)?
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from);
+            let rerank_enabled = cat
+                .setting(RERANKER_ENABLED_SETTING)?
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let server_path = cat
+                .setting(LLM_SERVER_PATH_SETTING)?
+                .filter(|v| !v.trim().is_empty());
+            let model_path = cat
+                .setting(LLM_MODEL_PATH_SETTING)?
+                .filter(|v| !v.trim().is_empty());
+            (
+                Arc::new(Reranker::new(ort_runtime, rerank_dir, rerank_enabled)),
+                Arc::new(LlmManager::new(LlmConfig { server_path, model_path })),
+            )
+        };
         // The vector index mirrors the catalog's stored chunks; the worker
         // keeps it in step on every store/forget.
         let vectors = Arc::new(VectorIndex::empty());
@@ -621,6 +708,8 @@ impl Engine {
             extractor,
             embedder,
             vectors,
+            reranker,
+            llm,
             hybrid: parking_lot::RwLock::new(HybridOptions::default()),
             progress,
             jobs,
@@ -640,6 +729,7 @@ impl Engine {
                 std::num::NonZeroUsize::new(PAGE_WORDS_CACHE).expect("non-zero cache"),
             )),
             timed: Mutex::new(None),
+            last_sync_poll: Mutex::new(0),
         });
         let worker = Worker {
             catalog: engine.catalog.clone(),
@@ -650,11 +740,14 @@ impl Engine {
             progress: engine.progress.clone(),
             scan: engine.scan.clone(),
             cancel: engine.cancel.clone(),
+            catalog_path: engine.catalog_path.clone(),
+            scratch_dir: engine.scratch_dir.clone(),
             on_progress,
             on_changed,
             embedding_changed: AtomicBool::new(false),
         };
         let ready = engine.ready.clone();
+        let _ = engine.reload_synonyms();
         std::thread::Builder::new()
             .name("arsiv-indexer".into())
             .spawn(move || worker.run(receiver, rebuild, &ready))?;
@@ -708,7 +801,19 @@ impl Engine {
             self.catalog.lock().set_schedule_last(id, now)?;
             *self.timed.lock() = Some(TimedRun { ends_at: local_to_unix(end), seen_running: false });
             self.jobs.send(Job::Folder(id)).map_err(|_| anyhow!("indexer stopped"))?;
-            break;
+            return Ok(());
+        }
+        // Poll read-only subscriber folders for new `.zoria-index/manifest.json`
+        // revisions on a calm interval when idle.
+        if idle {
+            let mut last_poll = self.last_sync_poll.lock();
+            if now.saturating_sub(*last_poll) >= SYNC_POLL_SECS {
+                *last_poll = now;
+                drop(last_poll);
+                if !self.catalog.lock().subscriber_folder_ids()?.is_empty() {
+                    let _ = self.jobs.send(Job::SyncAll);
+                }
+            }
         }
         Ok(())
     }
@@ -930,6 +1035,267 @@ impl Engine {
     /// A pack saved inside `folder` under its standard name, if any.
     pub fn find_folder_pack(&self, folder: &Path) -> Option<crate::pack::PackInfo> {
         crate::pack::find_in_folder(folder)
+    }
+
+    /// Reads `<folder>/.zoria-index/manifest.json` if this folder has a
+    /// published intranet delta index.
+    pub fn find_shared_manifest(&self, folder: &Path) -> Result<Option<SharedManifest>> {
+        crate::sync::read_manifest(folder)
+    }
+
+    /// Adds a shared folder in read-only Subscriber mode: never scans or OCRs
+    /// the share; pulls the base/delta index from `.zoria-index/manifest.json`.
+    pub fn add_folder_subscriber(&self, path: &str, kinds: Option<&[FileKind]>, check_acl: bool) -> Result<FolderInfo> {
+        if !Path::new(path).is_dir() {
+            return Err(EngineError::new("folder_missing", format!("Not a folder: {path}")));
+        }
+        if crate::sync::read_manifest(Path::new(path))?.is_none() {
+            return Err(EngineError::new("pack_invalid", format!("No .zoria-index manifest in {path}")));
+        }
+        let kinds = kinds.unwrap_or(&FileKind::DEFAULT);
+        let id = self.register_folder(path, kinds)?;
+        self.catalog.lock().set_folder_sync(id, FolderSyncMode::Subscriber, check_acl)?;
+        self.jobs.send(Job::Sync(id)).map_err(|_| anyhow!("indexer stopped"))?;
+        self.folder_info(id)
+    }
+
+    /// Switches a folder's intranet sharing role (`local`, `publisher` or
+    /// `subscriber`) and optional ACL visibility filter.
+    pub fn set_folder_sync(&self, id: i64, mode: FolderSyncMode, check_acl: bool) -> Result<FolderInfo> {
+        let root = self
+            .catalog
+            .lock()
+            .folder_path(id)?
+            .ok_or_else(|| EngineError::new("folder_missing", format!("No folder with id {id}")))?;
+        if mode == FolderSyncMode::Subscriber && crate::sync::read_manifest(Path::new(&root))?.is_none() {
+            return Err(EngineError::new("pack_invalid", format!("No .zoria-index manifest in {root}")));
+        }
+        self.catalog.lock().set_folder_sync(id, mode, check_acl)?;
+        self.restart_watcher()?;
+        match mode {
+            FolderSyncMode::Subscriber => {
+                self.jobs.send(Job::Sync(id)).map_err(|_| anyhow!("indexer stopped"))?;
+            }
+            FolderSyncMode::Publisher => {
+                self.jobs.send(Job::Publish(id)).map_err(|_| anyhow!("indexer stopped"))?;
+            }
+            FolderSyncMode::Local => {}
+        }
+        self.folder_info(id)
+    }
+
+    /// Publishes the folder's current index to `<folder>/.zoria-index/` as a
+    /// base pack (initial or compaction) or compact delta pack.
+    pub fn publish_folder_sync(&self, id: i64, app_version: &str) -> Result<SyncReport> {
+        let _scan = self.scan.lock();
+        self.detached_worker().publish_sync(id, app_version)
+    }
+
+    /// Synchronizes a Subscriber folder immediately from `<folder>/.zoria-index/`.
+    pub fn sync_folder(&self, id: i64) -> Result<SyncReport> {
+        let _scan = self.scan.lock();
+        self.detached_worker().sync_subscriber(id)
+    }
+
+    /// Configured intranet folder for offline updates (`latest.json` + installer).
+    pub fn intranet_update_dir(&self) -> Result<Option<String>> {
+        Ok(self.catalog.lock().setting(INTRANET_UPDATE_DIR_SETTING)?.filter(|v| !v.trim().is_empty()))
+    }
+
+    pub fn set_intranet_update_dir(&self, dir: Option<&str>) -> Result<Option<String>> {
+        let value = dir.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("");
+        self.catalog.lock().set_setting(INTRANET_UPDATE_DIR_SETTING, value)?;
+        self.intranet_update_dir()
+    }
+
+    /// Groups of identical files (same SHA-256 `content_hash`) across indexed folders.
+    pub fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
+        self.catalog.lock().duplicates()
+    }
+
+    /// Custom institution synonyms text (`a = b, c` per line).
+    pub fn custom_synonyms(&self) -> Result<String> {
+        Ok(self.catalog.lock().setting(CUSTOM_SYNONYMS_SETTING)?.unwrap_or_default())
+    }
+
+    /// Updates custom synonyms in the catalog and activates them immediately.
+    pub fn set_custom_synonyms(&self, text: &str) -> Result<String> {
+        self.catalog.lock().set_setting(CUSTOM_SYNONYMS_SETTING, text)?;
+        self.reload_synonyms()?;
+        self.custom_synonyms()
+    }
+
+    /// Merges catalog custom synonyms with any `.zoria-index/sozluk.txt`
+    /// published inside registered intranet folders.
+    fn reload_synonyms(&self) -> Result<()> {
+        let (local, folders) = {
+            let catalog = self.catalog.lock();
+            (
+                catalog.setting(CUSTOM_SYNONYMS_SETTING)?.unwrap_or_default(),
+                catalog.folder_ids()?,
+            )
+        };
+        let mut combined = local;
+        for (_, root) in folders {
+            let dict = Path::new(&root).join(crate::sync::SHARED_INDEX_DIR).join("sozluk.txt");
+            if let Ok(extra) = std::fs::read_to_string(&dict) {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&extra);
+            }
+        }
+        set_custom_synonyms(&combined);
+        Ok(())
+    }
+
+    /// Whether embedded images in `.docx` and `.pptx` files are OCR'd.
+    pub fn office_image_ocr(&self) -> bool {
+        self.extractor.office_image_ocr()
+    }
+
+    pub fn set_office_image_ocr(&self, enabled: bool) -> Result<bool> {
+        self.catalog
+            .lock()
+            .set_setting(OFFICE_IMAGE_OCR_SETTING, if enabled { "1" } else { "0" })?;
+        self.extractor.set_office_image_ocr(enabled);
+        Ok(enabled)
+    }
+
+    /// Status of the optional offline ONNX cross-encoder reranker (M4A).
+    pub fn rerank_status(&self) -> RerankStatus {
+        self.reranker.status()
+    }
+
+    /// Configures and persists the optional ONNX cross-encoder reranker folder and toggle.
+    pub fn set_reranker(&self, model_dir: Option<&str>, enabled: bool) -> Result<RerankStatus> {
+        let dir = model_dir.map(str::trim).filter(|v| !v.is_empty());
+        {
+            let cat = self.catalog.lock();
+            cat.set_setting(RERANKER_DIR_SETTING, dir.unwrap_or(""))?;
+            cat.set_setting(RERANKER_ENABLED_SETTING, if enabled { "1" } else { "0" })?;
+        }
+        self.reranker.configure(dir.map(PathBuf::from), enabled);
+        Ok(self.reranker.status())
+    }
+
+    /// Status of the optional offline 1.5B–2B local LLM sidecar (M4B).
+    pub fn llm_status(&self) -> LlmStatus {
+        self.llm.status()
+    }
+
+    /// Configures and persists `llama-server` binary + `.gguf` model paths.
+    pub fn set_llm_config(&self, config: LlmConfig) -> Result<LlmStatus> {
+        let clean = LlmConfig {
+            server_path: config.server_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            model_path: config.model_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        };
+        {
+            let cat = self.catalog.lock();
+            cat.set_setting(LLM_SERVER_PATH_SETTING, clean.server_path.as_deref().unwrap_or(""))?;
+            cat.set_setting(LLM_MODEL_PATH_SETTING, clean.model_path.as_deref().unwrap_or(""))?;
+        }
+        Ok(self.llm.configure(clean))
+    }
+
+    /// Stops any running loopback `llama-server` subprocess (called on app exit).
+    pub fn stop_llm(&self) {
+        self.llm.stop();
+    }
+
+    /// Summarizes one indexed document with the optional offline local LLM.
+    pub fn summarize_document(&self, path: &str, lang: &str) -> Result<LlmAnswer> {
+        let (file_name, pages) = {
+            let cat = self.catalog.lock();
+            let _ = cat
+                .file(path)?
+                .ok_or_else(|| EngineError::new("not_indexed", path.to_string()))?;
+            let pages: Vec<(usize, String)> = cat
+                .pages(path)?
+                .into_iter()
+                .filter(|p| p.error.is_none() && !p.text.trim().is_empty())
+                .map(|p| (p.index, p.text))
+                .collect();
+            let file_name = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            (file_name, pages)
+        };
+        self.llm
+            .summarize_document(path, &file_name, &pages, lang)
+            .map_err(|e| EngineError::new("internal", format!("{e:#}")))
+    }
+
+    /// Strict citation-grounded QA over 1–5 selected indexed documents.
+    pub fn ask_documents(&self, paths: &[String], question: &str, lang: &str) -> Result<LlmAnswer> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(EngineError::new("query_empty", "Question is empty"));
+        }
+        let terms = query_terms(question);
+        let matcher = Matcher::new(&terms, &self.index.options());
+        let mut scored_chunks: Vec<(usize, LlmSourceChunk)> = Vec::new();
+        {
+            let cat = self.catalog.lock();
+            for path in paths.iter().take(5) {
+                if cat.file(path)?.is_none() {
+                    continue;
+                }
+                let file_name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                let pages = cat.pages(path)?;
+                let mut doc_pages: Vec<(usize, usize, String)> = pages
+                    .into_iter()
+                    .filter(|p| p.error.is_none() && !p.text.trim().is_empty())
+                    .map(|p| {
+                        let score = matcher.page_ranges(&p.text).len();
+                        (score, p.index, p.text)
+                    })
+                    .collect();
+                doc_pages.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (score, page, text) in doc_pages.into_iter().take(3) {
+                    scored_chunks.push((
+                        score,
+                        LlmSourceChunk {
+                            path: path.clone(),
+                            file_name: file_name.clone(),
+                            page,
+                            text,
+                        },
+                    ));
+                }
+            }
+        }
+        scored_chunks.sort_by(|a, b| b.0.cmp(&a.0));
+        let chunks: Vec<LlmSourceChunk> = scored_chunks.into_iter().take(8).map(|(_, c)| c).collect();
+        self.llm
+            .ask_documents(&chunks, question, lang)
+            .map_err(|e| EngineError::new("internal", format!("{e:#}")))
+    }
+
+    /// Translates a natural-language query into Zoria Arşiv operator syntax.
+    pub fn translate_natural_query(&self, prompt: &str) -> Result<QueryTranslation> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err(EngineError::new("query_empty", "Prompt is empty"));
+        }
+        self.llm
+            .translate_natural_query(prompt)
+            .map_err(|e| EngineError::new("internal", format!("{e:#}")))
+    }
+
+    /// Evaluates document-level constraints including parenthesized Boolean
+    /// trees and multi-token regexes (falling back to catalog page text).
+    fn constraint_paths(&self, constraints: &QueryConstraints) -> Result<(Option<HashSet<String>>, HashSet<String>)> {
+        self.index.constraint_paths_with(constraints, &|pattern| {
+            let Some(re) = compile_safe_regex(pattern) else {
+                return Ok(HashSet::new());
+            };
+            self.catalog.lock().paths_matching_regex(&re)
+        })
     }
 
     /// Changes which kinds a folder indexes. Records of kinds no longer
@@ -1189,10 +1555,14 @@ impl Engine {
         let parsed = crate::query::parse(&request.query);
         let query: &str = &parsed.text;
         let sized = request.min_size.is_some() || request.max_size.is_some();
-        let constrained = !parsed.constraints.is_empty() || sized;
+        let scoped = request.folder_id.is_some();
+        let constrained = !parsed.constraints.is_empty() || sized || scoped;
         if query_terms(query).is_empty() {
-            // `tür:pdf tarih:2024`, `yazar:ayşe`: fields alone list files.
-            if parsed.constraints.fields.is_empty() {
+            // `tür:pdf tarih:2024`, `yazar:ayşe`, `/E-\d+-\d+/`: fields/regexes alone list files.
+            if parsed.constraints.fields.is_empty()
+                && parsed.constraints.regexes.is_empty()
+                && parsed.constraints.expr.is_none()
+            {
                 return Err(EngineError::new("query_empty", "Query has no searchable words"));
             }
             return self.field_window(request, &parsed.constraints, limit, excerpt_rows, started);
@@ -1232,13 +1602,20 @@ impl Engine {
         let (mut allowed, ruled_out) = if parsed.constraints.is_empty() {
             (None, HashSet::new())
         } else {
-            self.index.constraint_paths(&parsed.constraints)?
+            self.constraint_paths(&parsed.constraints)?
         };
         if sized {
             let in_range = self.catalog.lock().paths_in_size(request.min_size, request.max_size)?;
             allowed = Some(match allowed.take() {
                 Some(current) => current.intersection(&in_range).cloned().collect(),
                 None => in_range,
+            });
+        }
+        if let Some(folder_id) = request.folder_id {
+            let in_folder = self.catalog.lock().paths_in_folder(folder_id)?;
+            allowed = Some(match allowed.take() {
+                Some(current) => current.intersection(&in_folder).cloned().collect(),
+                None => in_folder,
             });
         }
         let permitted = |path: &str| !ruled_out.contains(path) && allowed.as_ref().is_none_or(|set| set.contains(path));
@@ -1248,7 +1625,7 @@ impl Engine {
             results.total_files = results.matched_paths.len();
         }
         lap(&mut timing.bm25);
-        let matcher = Matcher::new(&query_terms(query), &self.index.options());
+        let matcher = Matcher::with_regexes(&query_terms(query), &self.index.options(), &parsed.constraints.regexes);
         // A quoted phrase is exact-only: the BM25 side enforces it, so
         // vector-only candidates must not bypass it.
         let phrase_required = !quoted_phrases(query).is_empty();
@@ -1329,6 +1706,33 @@ impl Engine {
         if sorted {
             sort_hits(&mut ranked, request.sort, &catalog.sort_keys()?);
         }
+        // Optional per-hit NTFS read-access check for mixed-ACL shared folders.
+        let acl_roots = catalog.acl_checked_folders()?;
+        if !acl_roots.is_empty() {
+            let acl_norm: Vec<String> = acl_roots.iter().map(|r| normalize_folder(r)).collect();
+            let before = ranked.len();
+            ranked.retain(|hit| {
+                let key = normalize_folder(&hit.path);
+                if acl_norm.iter().any(|root| is_within(&key, root)) {
+                    std::fs::File::open(&hit.path).is_ok()
+                } else {
+                    true
+                }
+            });
+            total = total.saturating_sub(before - ranked.len());
+        }
+        // Optional offline ONNX cross-encoder reranking for natural-language queries
+        // when Relevance order is active (never slows exact/code lookups).
+        if !sorted && self.reranker.is_enabled() && !is_code_query(query) && ranked.len() > 1 {
+            let _ = rerank_candidates(&mut ranked, query, DEFAULT_RERANK_TOP_K, self.reranker.as_ref(), |hit| {
+                catalog
+                    .page_text_prefix(&hit.path, hit.page, 4096)
+                    .ok()
+                    .flatten()
+                    .map(|(text, _)| text)
+                    .unwrap_or_default()
+            });
+        }
         lap(&mut timing.fusion);
         let mut hits = Vec::new();
         // Identical files (same content_hash, e.g. logcat dumps kept in two
@@ -1344,6 +1748,8 @@ impl Engine {
                     file_name: Path::new(&hit.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     folder: Path::new(&hit.path).parent().map(path_key).unwrap_or_default(),
                     name_only: name_only.contains(&hit.path),
+                    hit_count: 0,
+                    matched_pages: 0,
                     path: hit.path,
                     kind: record.kind,
                     size: record.size,
@@ -1409,6 +1815,11 @@ impl Engine {
             }
             let path = Path::new(&hit.path);
             let is_name_only = name_only.contains(&hit.path);
+            let (hit_count, matched_pages) = if hit.semantic_only || is_name_only {
+                (0, 0)
+            } else {
+                count_doc_matches(&catalog, &hit.path, record.page_count, &matcher)
+            };
             hits.push(SearchHit {
                 file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 folder: path.parent().map(path_key).unwrap_or_default(),
@@ -1422,6 +1833,8 @@ impl Engine {
                 failed_pages: record.failed_pages,
                 semantic_only: hit.semantic_only,
                 name_only: is_name_only,
+                hit_count,
+                matched_pages,
                 score: hit.score,
                 snippets: found,
             });
@@ -1450,13 +1863,19 @@ impl Engine {
         started: Instant,
     ) -> Result<(SearchResponse, SearchTiming)> {
         let mut timing = SearchTiming::default();
-        let (allowed, ruled_out) = self.index.constraint_paths(constraints)?;
+        let (allowed, ruled_out) = self.constraint_paths(constraints)?;
         let mut allowed = allowed.unwrap_or_default();
         allowed.retain(|path| !ruled_out.contains(path));
         if request.min_size.is_some() || request.max_size.is_some() {
             let in_range = self.catalog.lock().paths_in_size(request.min_size, request.max_size)?;
             allowed.retain(|path| in_range.contains(path));
         }
+        if let Some(folder_id) = request.folder_id {
+            let in_folder = self.catalog.lock().paths_in_folder(folder_id)?;
+            allowed.retain(|path| in_folder.contains(path));
+        }
+        let regex_matcher = (!constraints.regexes.is_empty())
+            .then(|| Matcher::with_regexes(&[], &self.index.options(), &constraints.regexes));
         let date_ranges: Vec<(i64, i64)> = constraints
             .fields
             .iter()
@@ -1482,15 +1901,43 @@ impl Engine {
         if request.sort != SearchSort::Relevance {
             sort_hits(&mut ranked, request.sort, &catalog.sort_keys()?);
         }
+        let acl_roots = catalog.acl_checked_folders()?;
+        if !acl_roots.is_empty() {
+            let acl_norm: Vec<String> = acl_roots.iter().map(|r| normalize_folder(r)).collect();
+            ranked.retain(|hit| {
+                let key = normalize_folder(&hit.path);
+                if acl_norm.iter().any(|root| is_within(&key, root)) {
+                    std::fs::File::open(&hit.path).is_ok()
+                } else {
+                    true
+                }
+            });
+        }
         let total = ranked.len();
         let by_path: HashMap<&str, &FileRecord> = records.iter().map(|r| (r.path.as_str(), r)).collect();
         let mut hits = Vec::new();
         for (row, hit) in ranked.into_iter().skip(request.offset).take(limit).enumerate() {
             let Some(record) = by_path.get(hit.path.as_str()) else { continue };
             let mut found = Vec::new();
+            let mut hit_count = 0usize;
+            let mut matched_pages = 0usize;
             if row < excerpt_rows {
                 let mut page = None;
-                if !date_ranges.is_empty() {
+                if let Some(matcher) = &regex_matcher {
+                    (hit_count, matched_pages) = count_doc_matches(&catalog, &hit.path, record.page_count, matcher);
+                    for index in 0..record.page_count.clamp(0, 64) as usize {
+                        let Some((text, _)) = catalog.page_text_prefix(&hit.path, index, SNIPPET_READ_BYTES)? else { continue };
+                        let excerpts = snippets(&text, matcher, 2, SNIPPET_WIDTH);
+                        if excerpts.iter().any(|(_, ranges)| !ranges.is_empty()) {
+                            for (excerpt, highlights) in excerpts {
+                                found.push(Snippet { page: Some(index), text: excerpt, highlights });
+                            }
+                            page = Some(index);
+                            break;
+                        }
+                    }
+                }
+                if page.is_none() && !date_ranges.is_empty() {
                     for index in 0..record.page_count.clamp(0, FIELD_SNIPPET_PAGES) as usize {
                         let Some((text, _)) = catalog.page_text_prefix(&hit.path, index, SNIPPET_READ_BYTES)? else { continue };
                         if let Some((excerpt, highlights)) = date_snippet(&text, &date_ranges, SNIPPET_WIDTH) {
@@ -1522,6 +1969,8 @@ impl Engine {
                 failed_pages: record.failed_pages,
                 semantic_only: false,
                 name_only: false,
+                hit_count,
+                matched_pages,
                 score: 0.0,
                 snippets: found,
             });
@@ -1703,7 +2152,7 @@ impl Engine {
         let record = catalog
             .file(path)?
             .ok_or_else(|| EngineError::new("not_indexed", path.to_string()))?;
-        let matcher = Matcher::new(&query_terms(query), &self.index.options());
+        let matcher = Matcher::with_regexes(&query_terms(query), &self.index.options(), &parsed.constraints.regexes);
         let pages = catalog
             .pages(path)?
             .into_iter()
@@ -1767,6 +2216,32 @@ impl Engine {
         Ok(file)
     }
 
+    /// Removes temporary read-only copies extracted from archives by this
+    /// process (called on app exit so sensitive files do not linger in %TEMP%).
+    pub fn cleanup_archive_temp_copies() {
+        let root = std::env::temp_dir().join("Zoria Arşiv").join("arşivden açılan");
+        let prefix = format!("{}-", std::process::id());
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let path = entry.path();
+                    // Clear read-only attribute on extracted files before removing.
+                    if let Ok(inner) = std::fs::read_dir(&path) {
+                        for file in inner.flatten() {
+                            if let Ok(meta) = file.metadata() {
+                                let mut perm = meta.permissions();
+                                perm.set_readonly(false);
+                                let _ = std::fs::set_permissions(file.path(), perm);
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&root);
+    }
+
     /// Page `page` of an indexed PDF or image, rendered `width` px wide
     /// (clamped to 200–2400) as JPEG. Recently used pages come from an LRU
     /// cache keyed by path, page, width and the indexed mtime.
@@ -1824,7 +2299,7 @@ impl Engine {
             let source = catalog.pages(path)?.into_iter().find(|p| p.index == page).map(|p| (p.source, p.error.is_none()));
             (record, source)
         };
-        if terms.is_empty() || source != Some((TextSource::Ocr, true)) {
+        if (terms.is_empty() && parsed.constraints.regexes.is_empty()) || source != Some((TextSource::Ocr, true)) {
             return Ok(none);
         }
         let key = (path.to_string(), page, record.modified, record.modified_subsec);
@@ -1832,19 +2307,28 @@ impl Engine {
         let words = match cached {
             Some(words) => words,
             None => {
-                if !Path::new(path).is_file() {
-                    return Err(EngineError::new("file_missing", path.to_string()));
-                }
-                let words = self
-                    .extractor
-                    .page_words(Path::new(path), record.kind, page)
-                    .map_err(|e| EngineError::new("preview_unavailable", format!("{e:#}")))?;
-                let words = Arc::new(words);
+                // Fast path: word boxes saved during initial OCR (or imported
+                // from a `.zarsiv` pack) avoid re-running Tesseract or touching SMB.
+                let stored = self.catalog.lock().page_words(path, page).ok().flatten();
+                let words = match stored {
+                    Some(words) => Arc::new(words),
+                    None => {
+                        if !Path::new(path).is_file() {
+                            return Err(EngineError::new("file_missing", path.to_string()));
+                        }
+                        let words = self
+                            .extractor
+                            .page_words(Path::new(path), record.kind, page)
+                            .map_err(|e| EngineError::new("preview_unavailable", format!("{e:#}")))?;
+                        let _ = self.catalog.lock().set_page_words(path, page, &words);
+                        Arc::new(words)
+                    }
+                };
                 self.page_words.lock().put(key, Arc::clone(&words));
                 words
             }
         };
-        let matcher = Matcher::new(&terms, &self.index.options());
+        let matcher = Matcher::with_regexes(&terms, &self.index.options(), &parsed.constraints.regexes);
         Ok(PageMatches { page, boxes: matched_boxes(&words, &matcher) })
     }
 
@@ -1916,6 +2400,8 @@ impl Engine {
             progress: self.progress.clone(),
             scan: self.scan.clone(),
             cancel: self.cancel.clone(),
+            catalog_path: self.catalog_path.clone(),
+            scratch_dir: self.scratch_dir.clone(),
             on_progress: Arc::new(|_| {}),
             on_changed: Arc::new(|_| {}),
             embedding_changed: AtomicBool::new(false),
@@ -1932,6 +2418,8 @@ struct Worker {
     progress: Arc<Mutex<IndexProgress>>,
     cancel: Arc<AtomicBool>,
     scan: Arc<Mutex<()>>,
+    catalog_path: PathBuf,
+    scratch_dir: PathBuf,
     on_progress: ProgressSink,
     on_changed: ChangedSink,
     embedding_changed: AtomicBool,
@@ -1965,21 +2453,25 @@ impl Worker {
             // shown in the panel meanwhile.
             let result = self.run_backfill();
             self.settle(&result, Some(&receiver));
+            let _ = self.run_job(Job::SyncAll);
+            self.auto_publish_publishers();
         }
         ready.set();
         while let Ok(job) = receiver.recv() {
-            // An explicit backfill needs no second pass right after it (a
-            // file whose embed failed would be retried at once).
-            let embed_job = matches!(job, Job::Embed);
+            // An explicit backfill or sync/publish needs no follow-up backfill.
+            let skip_followup = matches!(job, Job::Embed | Job::Sync(_) | Job::SyncAll | Job::Publish(_));
             let result = self.run_job(job);
             let flagged = self.settle(&result, Some(&receiver));
             // Successful scans may still leave unembedded files (embed was
             // skipped mid-run); finish them in the background. A cancelled
             // job leaves the rest for the next run — no background churn
             // right after "İptal".
-            if result.is_ok() && !flagged && !embed_job {
+            if result.is_ok() && !flagged && !skip_followup {
                 let result = self.run_backfill();
-                self.settle(&result, Some(&receiver));
+                let bf_flagged = self.settle(&result, Some(&receiver));
+                if result.is_ok() && !bf_flagged {
+                    self.auto_publish_publishers();
+                }
             }
         }
     }
@@ -2099,15 +2591,46 @@ impl Worker {
         match job {
             Job::All => {
                 let folders = self.catalog.lock().folder_ids()?;
-                self.scan_folders(&folders, None)
+                let mut scan_list = Vec::new();
+                let mut sync_list = Vec::new();
+                for (id, path) in folders {
+                    if self.catalog.lock().folder_sync(id)?.is_some_and(|(m, _, _)| m == FolderSyncMode::Subscriber) {
+                        sync_list.push(id);
+                    } else {
+                        scan_list.push((id, path));
+                    }
+                }
+                for id in sync_list {
+                    let _ = self.sync_subscriber(id);
+                }
+                self.scan_folders(&scan_list, None)
             }
             Job::Live | Job::Resume => {
                 let folders = self.catalog.lock().live_folder_ids()?;
                 self.scan_folders(&folders, None)
             }
             Job::Folder(id) => {
+                if self.catalog.lock().folder_sync(id)?.is_some_and(|(m, _, _)| m == FolderSyncMode::Subscriber) {
+                    let _ = self.sync_subscriber(id)?;
+                    return Ok(());
+                }
                 let Some(path) = self.catalog.lock().folder_path(id)? else { return Ok(()) };
                 self.scan_folders(&[(id, path)], None)
+            }
+            Job::Sync(id) => {
+                let _ = self.sync_subscriber(id)?;
+                Ok(())
+            }
+            Job::SyncAll => {
+                let subscribers = self.catalog.lock().subscriber_folder_ids()?;
+                for (id, _) in subscribers {
+                    let _ = self.sync_subscriber(id);
+                }
+                Ok(())
+            }
+            Job::Publish(id) => {
+                let _ = self.publish_sync(id, env!("CARGO_PKG_VERSION"))?;
+                Ok(())
             }
             Job::Imported(ids) => {
                 let mut folders = Vec::new();
@@ -2374,6 +2897,10 @@ impl Worker {
                 continue;
             }
             if entry.file_type().is_dir() {
+                if entry.depth() > 0 && entry.file_name() == crate::sync::SHARED_INDEX_DIR {
+                    walker.skip_current_dir();
+                    continue;
+                }
                 if last_report.elapsed() >= Duration::from_millis(250) {
                     last_report = Instant::now();
                     self.emit(|p| if p.phase == IndexPhase::Scanning { p.current = Some(path_key(path)) }, extra);
@@ -2850,6 +3377,224 @@ impl Worker {
 }
 
 impl Worker {
+    /// Best-effort auto-publish for every Publisher folder after a completed
+    /// scan + embedding pass.
+    fn auto_publish_publishers(&self) {
+        let publishers = self.catalog.lock().publisher_folder_ids().unwrap_or_default();
+        for (id, _) in publishers {
+            let _scan = self.scan.lock();
+            let _ = self.publish_sync(id, env!("CARGO_PKG_VERSION"));
+        }
+    }
+
+    /// Publishes a folder's index into `<folder>/.zoria-index/` as either a
+    /// full base pack (first publish, missing base, or delta compaction) or
+    /// an incremental delta pack. Caller holds `self.scan`.
+    fn publish_sync(&self, folder_id: i64, app_version: &str) -> Result<SyncReport> {
+        let (root, kinds, file_count) = {
+            let catalog = self.catalog.lock();
+            let root = catalog
+                .folder_path(folder_id)?
+                .ok_or_else(|| EngineError::new("folder_missing", format!("No folder with id {folder_id}")))?;
+            let kinds = catalog.folder_kinds(folder_id)?.unwrap_or_default();
+            let count = catalog.file_paths(folder_id)?.len() as i64;
+            (root, kinds, count)
+        };
+        let root_path = Path::new(&root);
+        let dir = crate::sync::shared_dir(root_path);
+        let existing = crate::sync::read_manifest(root_path).ok().flatten();
+        let ocr_language = self.extractor.ocr_language();
+        let meta = crate::pack::PackMeta {
+            app_version,
+            ocr_language: &ocr_language,
+            vector_id: crate::embed::VECTOR_ID,
+            extract_version: crate::catalog::EXTRACT_VERSION,
+        };
+        let (upserted_rels, deleted_rels) = self.catalog.lock().diff_sync_state(folder_id, &root, &kinds)?;
+        let need_base = match &existing {
+            None => true,
+            Some(m) => {
+                !dir.join(&m.base_file).is_file()
+                    || m.deltas.len() >= crate::sync::COMPACT_AFTER_DELTAS
+                    || m.vector_id != meta.vector_id
+                    || m.ocr_language != meta.ocr_language
+            }
+        };
+        if !need_base && upserted_rels.is_empty() && deleted_rels.is_empty() {
+            let rev = existing.as_ref().map_or(0, |m| m.revision);
+            return Ok(SyncReport {
+                mode: FolderSyncMode::Publisher,
+                revision: rev,
+                upserted: 0,
+                deleted: 0,
+                compacted: false,
+                up_to_date: true,
+            });
+        }
+        let next_rev = existing.as_ref().map_or(1, |m| m.revision + 1);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| EngineError::new("pack_write", format!("{}: {e}", dir.display())))?;
+        let (manifest, upserted_count, deleted_count, compacted) = if need_base {
+            let base_name = crate::sync::base_file_name(next_rev);
+            let info = crate::pack::write_pack(
+                &self.catalog_path,
+                &self.scratch_dir,
+                folder_id,
+                &root,
+                &kinds,
+                &meta,
+                &dir.join(&base_name),
+            )?;
+            let manifest = crate::sync::new_base_manifest(next_rev, base_name, &root, info.file_count, &meta);
+            (manifest, info.file_count as usize, 0, existing.is_some())
+        } else {
+            let mut manifest = existing.expect("checked above");
+            let delta_name = crate::sync::delta_file_name(next_rev);
+            let entry = crate::sync::write_delta_pack(
+                &self.catalog_path,
+                &self.scratch_dir,
+                folder_id,
+                &root,
+                &kinds,
+                &upserted_rels,
+                &deleted_rels,
+                &meta,
+                &dir.join(&delta_name),
+                next_rev,
+            )?;
+            let up = upserted_rels.len();
+            let del = deleted_rels.len();
+            manifest.revision = next_rev;
+            manifest.updated_at = now();
+            manifest.file_count = file_count;
+            manifest.app_version = app_version.to_string();
+            manifest.deltas.push(entry);
+            (manifest, up, del, false)
+        };
+        crate::sync::write_manifest_atomic(&dir, &manifest)?;
+        crate::sync::prune_old_files(&dir, &manifest);
+        {
+            let mut catalog = self.catalog.lock();
+            catalog.snapshot_sync_state(folder_id, &root, &kinds)?;
+            catalog.set_folder_sync_progress(folder_id, manifest.revision, now(), None)?;
+        }
+        Ok(SyncReport {
+            mode: FolderSyncMode::Publisher,
+            revision: manifest.revision,
+            upserted: upserted_count,
+            deleted: deleted_count,
+            compacted,
+            up_to_date: false,
+        })
+    }
+
+    /// Pulls new base/delta packs from `<folder>/.zoria-index/` into a
+    /// Subscriber folder without scanning or OCR'ing the share. Caller holds `self.scan`.
+    fn sync_subscriber(&self, folder_id: i64) -> Result<SyncReport> {
+        let (root, kinds, current_rev) = {
+            let catalog = self.catalog.lock();
+            let root = catalog
+                .folder_path(folder_id)?
+                .ok_or_else(|| EngineError::new("folder_missing", format!("No folder with id {folder_id}")))?;
+            let kinds = catalog.folder_kinds(folder_id)?.unwrap_or_default();
+            let rev = catalog.folder_sync(folder_id)?.map_or(0, |(_, r, _)| r);
+            (root, kinds, rev)
+        };
+        let root_path = Path::new(&root);
+        let Some(manifest) = crate::sync::read_manifest(root_path)? else {
+            return Err(EngineError::new("pack_invalid", format!("No .zoria-index manifest in {root}")));
+        };
+        if current_rev >= manifest.revision {
+            return Ok(SyncReport {
+                mode: FolderSyncMode::Subscriber,
+                revision: current_rev,
+                upserted: 0,
+                deleted: 0,
+                compacted: false,
+                up_to_date: true,
+            });
+        }
+        let dir = crate::sync::shared_dir(root_path);
+        let keep_vectors = manifest.vector_id == crate::embed::VECTOR_ID;
+        let full_reset = current_rev == 0 || current_rev < manifest.base_revision;
+        let mut total_upserted = 0usize;
+        let mut total_deleted = 0usize;
+        if full_reset {
+            let base_path = dir.join(&manifest.base_file);
+            let local_base = crate::pack::LocalPack::copy(&base_path, &self.scratch_dir)?;
+            let removed = self.catalog.lock().clear_folder_records(folder_id)?;
+            for path in &removed {
+                self.vectors.remove(path);
+            }
+            let imported = self.catalog.lock().import_pack(folder_id, local_base.path(), &kinds, keep_vectors)?;
+            total_upserted += imported.max(0) as usize;
+            drop(local_base);
+            for delta in manifest.deltas.iter().filter(|d| d.revision > manifest.base_revision) {
+                let local_delta = crate::pack::LocalPack::copy(&dir.join(&delta.file), &self.scratch_dir)?;
+                let (up, del) = self.catalog.lock().apply_delta_pack(folder_id, local_delta.path(), &kinds, keep_vectors)?;
+                total_upserted += up.len();
+                total_deleted += del.len();
+            }
+            if self.embedder.is_some() {
+                let chunks = self.catalog.lock().folder_chunks(folder_id)?;
+                let mut by_path: HashMap<String, (FileKind, i64, Vec<(usize, Vec<f32>)>)> = HashMap::new();
+                for (path, kind, modified, page, vector) in chunks {
+                    by_path.entry(path).or_insert((kind, modified, Vec::new())).2.push((page, vector));
+                }
+                for (path, (kind, modified, chunks)) in by_path {
+                    self.vectors.set(&path, kind, modified, &chunks);
+                }
+            }
+            self.rebuild_index()?;
+        } else {
+            let mut writer = self.index.writer()?;
+            for delta in manifest.deltas.iter().filter(|d| d.revision > current_rev) {
+                let local_delta = crate::pack::LocalPack::copy(&dir.join(&delta.file), &self.scratch_dir)?;
+                let (upserted, deleted) =
+                    self.catalog.lock().apply_delta_pack(folder_id, local_delta.path(), &kinds, keep_vectors)?;
+                total_upserted += upserted.len();
+                total_deleted += deleted.len();
+                for path in &deleted {
+                    self.index.delete_path(&writer, path);
+                    self.vectors.remove(path);
+                }
+                for path in &upserted {
+                    let (record, pages, meta, chunks) = {
+                        let catalog = self.catalog.lock();
+                        (
+                            catalog.file(path)?,
+                            catalog.pages(path)?,
+                            catalog.meta(path)?,
+                            if self.embedder.is_some() { catalog.chunks(path)? } else { Vec::new() },
+                        )
+                    };
+                    if let Some(record) = record {
+                        let mut document = ExtractedDocument::new(record.kind, pages);
+                        document.meta = meta.unwrap_or_default();
+                        self.index.add(&writer, path, record.modified, &document)?;
+                        if self.embedder.is_some() {
+                            self.vectors.set(path, record.kind, record.modified, &chunks);
+                        }
+                    }
+                }
+            }
+            self.commit_index(&mut writer)?;
+        }
+        self.catalog
+            .lock()
+            .set_folder_sync_progress(folder_id, manifest.revision, now(), Some(manifest.updated_at))?;
+        let count = self.catalog.lock().document_count()?;
+        (self.on_changed)(count);
+        Ok(SyncReport {
+            mode: FolderSyncMode::Subscriber,
+            revision: manifest.revision,
+            upserted: total_upserted,
+            deleted: total_deleted,
+            compacted: full_reset,
+            up_to_date: false,
+        })
+    }
+
     /// Stored pages of an identical, fully read file elsewhere in the
     /// catalog (copy, move, rename) — the expensive OCR is not repeated, and
     /// when that file is already embedded its chunk vectors are copied too.
@@ -2862,7 +3607,7 @@ impl Worker {
         let catalog = self.catalog.lock();
         let language = self.extractor.ocr_language();
         let (source, embedded) = catalog.reusable_source(content_hash?, kind, key, &language).ok()??;
-        let pages = catalog.pages(&source).ok()?;
+        let pages = catalog.pages_with_words(&source).ok()?;
         let donor_meta = catalog.meta(&source).ok().flatten();
         drop(catalog);
         let mut document = ExtractedDocument::new(kind, pages);
@@ -3396,7 +4141,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn request(query: &str, limit: usize, offset: usize) -> SearchRequest {
-        SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, sort: SearchSort::Relevance, limit, offset }
+        SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, folder_id: None, sort: SearchSort::Relevance, limit, offset }
     }
 
     #[test]
@@ -4925,6 +5670,222 @@ pub(crate) mod tests {
         assert!(engine.search(&request("kalem", 10, 0)).is_ok_and(|r| r.total == 0), "file was re-read");
         let view = engine.document(file.to_str().unwrap(), "tablo").unwrap();
         assert_eq!(view.pages[0].highlights.len(), 1);
+    }
+
+    #[test]
+    fn m3_boolean_parentheses_regex_synonyms_duplicates_and_folder_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let f1 = dir.path().join("hukuk");
+        let f2 = dir.path().join("muhasebe");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+
+        std::fs::write(f1.join("sozlesme-a.txt"), "Kira bedeli 2024 E-1234-5678 kira kira kesin").unwrap();
+        std::fs::write(f1.join("taslak-b.txt"), "Depozito 2024 taslak E-9999-0001").unwrap();
+        std::fs::write(f2.join("kopya.txt"), "Kira bedeli 2024 E-1234-5678 kira kira kesin").unwrap();
+        std::fs::write(f2.join("depozito-c.txt"), "Depozito 2024 onaylandi").unwrap();
+        std::fs::write(f2.join("zimmet.txt"), "Personel ayniyat tutanagi hazirlandi").unwrap();
+
+        let engine = test_engine(&data);
+        let id1 = engine.index_folder_blocking(f1.to_str().unwrap(), &|_| {}).unwrap();
+        let id2 = engine.index_folder_blocking(f2.to_str().unwrap(), &|_| {}).unwrap();
+
+        // 1. Parenthesized Boolean: (kira VEYA depozito) VE 2024 DEĞİL taslak
+        let bool_res = engine.search(&request("(kira VEYA depozito) VE 2024 DEĞİL taslak", 20, 0)).unwrap();
+        let names: Vec<&str> = bool_res.hits.iter().map(|h| h.file_name.as_str()).collect();
+        assert!(names.contains(&"sozlesme-a.txt"), "{names:?}");
+        assert!(names.contains(&"depozito-c.txt"), "{names:?}");
+        assert!(!names.contains(&"taslak-b.txt"), "{names:?}");
+        let hit_a = bool_res.hits.iter().find(|h| h.file_name == "sozlesme-a.txt").unwrap();
+        assert!(hit_a.hit_count >= 3, "expected multiple match hits, got {}", hit_a.hit_count);
+        assert_eq!(hit_a.matched_pages, 1);
+
+        // 2. Multi-token Regex search + document highlight
+        let re_res = engine.search(&request("/E-\\d{4}-\\d{4}/", 20, 0)).unwrap();
+        assert_eq!(re_res.total, 3);
+        let doc = engine.document(f1.join("sozlesme-a.txt").to_str().unwrap(), "/E-\\d{4}-\\d{4}/").unwrap();
+        assert_eq!(doc.pages[0].highlights.len(), 1);
+
+        // 3. Folder scope filter
+        let scoped = SearchRequest { folder_id: Some(id1), ..request("2024", 20, 0) };
+        let scoped_res = engine.search(&scoped).unwrap();
+        assert_eq!(scoped_res.total, 2);
+        assert!(scoped_res.hits.iter().all(|h| h.path.contains("hukuk")));
+
+        let scoped2 = SearchRequest { folder_id: Some(id2), ..request("2024", 20, 0) };
+        assert_eq!(engine.search(&scoped2).unwrap().total, 2);
+
+        // 4. Custom institution synonyms (`zimmet = ayniyat`)
+        engine.set_custom_synonyms("zimmet = ayniyat, demirbas").unwrap();
+        let syn_res = engine.search(&request("zimmet&", 20, 0)).unwrap();
+        assert!(syn_res.hits.iter().any(|h| h.file_name == "zimmet.txt"), "{:?}", syn_res.hits);
+        engine.set_custom_synonyms("").unwrap();
+
+        // 5. Duplicate detection
+        let dups = engine.duplicates().unwrap();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].paths.len(), 2);
+
+        // 6. Office image OCR setting persists
+        assert!(engine.office_image_ocr());
+        assert!(!engine.set_office_image_ocr(false).unwrap());
+        assert!(!engine.office_image_ocr());
+    }
+
+    #[test]
+    fn m4_reranker_and_llm_settings_stay_inert_until_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let engine = test_engine(&data);
+
+        let r0 = engine.rerank_status();
+        assert!(!r0.configured && !r0.enabled && !r0.ready);
+        let l0 = engine.llm_status();
+        assert!(!l0.configured && !l0.ready && !l0.running);
+
+        let r1 = engine.set_reranker(Some(dir.path().to_str().unwrap()), true).unwrap();
+        assert!(r1.configured && r1.enabled && !r1.ready);
+        let l1 = engine
+            .set_llm_config(LlmConfig {
+                server_path: Some(dir.path().join("missing-llama.exe").to_string_lossy().into_owned()),
+                model_path: Some(dir.path().join("missing.gguf").to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        assert!(l1.configured && !l1.ready && !l1.running);
+
+        // Clearing returns both to zero-overhead unconfigured state.
+        let r2 = engine.set_reranker(None, false).unwrap();
+        assert!(!r2.configured && !r2.enabled);
+        let l2 = engine.set_llm_config(LlmConfig::default()).unwrap();
+        assert!(!l2.configured && !l2.ready);
+    }
+
+    #[test]
+    fn shared_index_dir_files_are_rejected_by_allowed_child_path() {
+        let root = Path::new("/tmp/share");
+        let manifest = root.join(crate::sync::SHARED_INDEX_DIR).join("manifest.json");
+        assert!(!allowed_child_path(root, &manifest).unwrap());
+        let normal = root.join("belge.txt");
+        assert!(allowed_child_path(root, &normal).unwrap());
+    }
+
+    /// Live hardware benchmark/smoke test for real ONNX reranker + real GGUF LLM
+    /// (run on local hardware with `--ignored --nocapture` and env vars set).
+    #[test]
+    #[ignore]
+    fn live_ai_reranker_and_llm_smoke() {
+        let ort_dir = PathBuf::from(std::env::var("ARSIV_LIVE_ORT_DIR").expect("ARSIV_LIVE_ORT_DIR"));
+        let rerank_dir = std::env::var("ARSIV_LIVE_RERANKER_DIR").expect("ARSIV_LIVE_RERANKER_DIR");
+        let llm_server = std::env::var("ARSIV_LIVE_LLM_SERVER").expect("ARSIV_LIVE_LLM_SERVER");
+        let llm_model = std::env::var("ARSIV_LIVE_LLM_MODEL").expect("ARSIV_LIVE_LLM_MODEL");
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let docs = dir.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let p_kira = docs.join("Kira_Sozlesmesi_2024.txt");
+        let p_ihale = docs.join("Ihale_Sartnamesi_2024.txt");
+        let p_genelge = docs.join("Arsiv_Genelgesi_2024.txt");
+        std::fs::write(
+            &p_kira,
+            "KİRA SÖZLEŞMESİ\nTaraflar: Ankara Çankaya Belediyesi ile Anadolu Teknoloji A.Ş.\nTarih: 15.03.2024\nMadde 1: Aylık kira bedeli 42.500 TL olup her ayın 5. iş gününde ödenir.\nMadde 2: Depozito tutarı 85.000 TL'dir. Erken fesih halinde 60 gün önceden yazılı bildirim zorunludur.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &p_ihale,
+            "İHALE TEKNİK ŞARTNAMESİ\nKonu: Kurum sunucu odası kesintisiz güç kaynağı alımı.\nTarih: 22.05.2024\nTahmini bedel: 1.250.000 TL. Teslim süresi sözleşme imzasından itibaren 45 takvim günüdür.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &p_genelge,
+            "KURUM ARŞİV GENELGESİ 2024/12\nTarih: 02.01.2024\nTüm resmi yazışmalar dijital ortamda saklanacak ve yılda bir kez yedeklenecektir. Gizli evraklar dış ağa aktarılamaz.\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open(
+            EnginePaths {
+                data_dir: data,
+                pdfium_dir: dir.path().join("no-pdfium"),
+                ocr: OcrConfig {
+                    binary: dir.path().join("no-tesseract"),
+                    tessdata: dir.path().join("no-tessdata"),
+                    language: "tur".into(),
+                    timeout: Duration::from_secs(10),
+                    threads: 1,
+                },
+                ocr_jobs: 1,
+                deskew: false,
+                embed: Some(EmbedConfig {
+                    runtime: ort_dir,
+                    models: dir.path().join("no-embed-models"),
+                }),
+            },
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        engine.index_folder_blocking(docs.to_str().unwrap(), &|_| {}).unwrap();
+
+        // 1. Real ONNX Cross-Encoder Reranker (`bge-reranker-v2-m3`)
+        let t0 = Instant::now();
+        let r_status = engine.set_reranker(Some(&rerank_dir), true).unwrap();
+        eprintln!("RERANK_STATUS ({:.0} ms): {:?}", t0.elapsed().as_millis(), r_status);
+        assert!(r_status.ready, "reranker failed: {r_status:?}");
+
+        let t1 = Instant::now();
+        let reranked = engine
+            .search(&request("erken fesih bildirim suresi kac gun", 10, 0))
+            .unwrap();
+        eprintln!(
+            "RERANK_SEARCH ({:.0} ms): {:?}",
+            t1.elapsed().as_millis(),
+            reranked.hits.iter().map(|h| &h.file_name).collect::<Vec<_>>()
+        );
+        assert_eq!(reranked.hits[0].file_name, "Kira_Sozlesmesi_2024.txt");
+
+        // 2. Real Local 1.5B GGUF LLM (`ufakzeka-2-Q4_K_M.gguf` via `llama-server.exe`, CPU-only)
+        let l_status = engine
+            .set_llm_config(LlmConfig {
+                server_path: Some(llm_server),
+                model_path: Some(llm_model),
+            })
+            .unwrap();
+        eprintln!("LLM_STATUS: {:?}", l_status);
+        assert!(l_status.ready, "llm failed: {l_status:?}");
+
+        let sum = engine.summarize_document(p_kira.to_str().unwrap(), "tr").unwrap();
+        eprintln!("LLM_SUMMARY ({} ms):\n{}\n", sum.took_ms, sum.text);
+        assert!(!sum.text.is_empty());
+
+        let qa_ok = engine
+            .ask_documents(
+                &[p_kira.to_string_lossy().into_owned(), p_ihale.to_string_lossy().into_owned()],
+                "Kira sözleşmesinde depozito tutarı kaç TL ve erken fesih bildirimi kaç gün önceden yapılmalı?",
+                "tr",
+            )
+            .unwrap();
+        eprintln!("LLM_QA_GROUNDED ({} ms, not_found={}):\n{}\n", qa_ok.took_ms, qa_ok.not_found, qa_ok.text);
+        assert!(!qa_ok.not_found);
+        assert!(qa_ok.text.contains("85.000") || qa_ok.text.contains("85000") || qa_ok.text.contains("60"), "{}", qa_ok.text);
+
+        let qa_refuse = engine
+            .ask_documents(
+                &[p_kira.to_string_lossy().into_owned(), p_ihale.to_string_lossy().into_owned()],
+                "Şirket aracının plaka numarası nedir?",
+                "tr",
+            )
+            .unwrap();
+        eprintln!("LLM_QA_REFUSAL ({} ms, not_found={}):\n{}\n", qa_refuse.took_ms, qa_refuse.not_found, qa_refuse.text);
+
+        let tr_q = engine
+            .translate_natural_query("2024 yılında muhasebeden gelen kira PDF dosyaları")
+            .unwrap();
+        eprintln!("LLM_QUERY_TRANSLATE ({} ms): {:?}\n", tr_q.took_ms, tr_q.query);
+        assert!(!tr_q.query.is_empty());
+
+        engine.stop_llm();
     }
 }
 

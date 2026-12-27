@@ -215,3 +215,97 @@ fn a_pack_works_across_a_unc_path() {
     let docx_first = Path::new(&first.folders().unwrap()[0].path).join("sözleşme.docx");
     assert_eq!(indexed_at(&second, &docx), indexed_at(&first, &docx_first), "not read again over the share");
 }
+
+#[test]
+fn pack_preserves_doc_meta_and_ocr_word_boxes_without_reading_source_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Catalog::open(&dir.path().join("a.db")).unwrap();
+    let root = dir.path().join("kaynak");
+    std::fs::create_dir_all(&root).unwrap();
+    let folder = source.add_folder(root.to_str().unwrap()).unwrap();
+    let root_key = source.folder_path(folder).unwrap().unwrap();
+    let path = root.join("tarama.pdf");
+    let record = FileRecord {
+        path: path_key(&path), folder_id: folder, kind: FileKind::Pdf, size: 120, modified: 200,
+        modified_subsec: Some(9), page_count: 1, ocr_pages: 1, low_confidence_pages: 0, failed_pages: 0,
+        content_hash: Some("hh".into()), ocr_language: Some("tur".into()),
+    };
+    let word = crate::model::WordBox { text: "Sözleşme".into(), x: 0.1, y: 0.2, w: 0.25, h: 0.03 };
+    let page = crate::model::PageText::new(0, "Sözleşme metni".into(), TextSource::Ocr, Some(0.92)).with_words(vec![word.clone()]);
+    source.store(&record, &[page], &[], None, true, 10).unwrap();
+    source.set_meta(&record.path, &DocMeta { author: Some("Ahmet Yılmaz".into()), title: Some("Kira Belgesi".into()) }).unwrap();
+    drop(source);
+
+    let pack = dir.path().join("meta-words.zarsiv");
+    let meta = crate::pack::PackMeta { app_version: "0.6.1", ocr_language: "tur", vector_id: "x", extract_version: 2 };
+    crate::pack::write_pack(&dir.path().join("a.db"), &dir.path().join("scratch"), folder, &root_key, &FileKind::DEFAULT, &meta, &pack).unwrap();
+
+    // Target folder has NO files on disk at all — metadata and OCR word boxes must come purely from the pack.
+    let mut target = Catalog::open(&dir.path().join("b.db")).unwrap();
+    let other = dir.path().join("hedef");
+    std::fs::create_dir_all(&other).unwrap();
+    let id = target.add_folder(other.to_str().unwrap()).unwrap();
+    assert_eq!(target.import_pack(id, &pack, &FileKind::DEFAULT, true).unwrap(), 1);
+    let key = path_key(&other.join("tarama.pdf"));
+    let imported_meta = target.meta(&key).unwrap().expect("meta_read=1 preserved");
+    assert_eq!(imported_meta.author.as_deref(), Some("Ahmet Yılmaz"));
+    assert_eq!(imported_meta.title.as_deref(), Some("Kira Belgesi"));
+    let boxes = target.page_words(&key, 0).unwrap().expect("OCR word boxes preserved");
+    assert_eq!(boxes.len(), 1);
+    assert_eq!(boxes[0].text, word.text);
+    assert!((boxes[0].x - word.x).abs() < 1e-4);
+}
+
+#[test]
+fn intranet_publisher_delta_and_subscriber_sync_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let share = dir.path().join("ortak-paylasim");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("ilk.txt"), "birinci belge kurumsal arsiv").unwrap();
+    std::fs::write(share.join("silinecek.txt"), "silinecek eski dosya benzersizkelime").unwrap();
+
+    // Machine 1: Publisher scans and publishes revision 1 (base pack).
+    let pub_engine = test_engine(&dir.path().join("pub-data"));
+    let pub_folder = pub_engine.index_folder_blocking(share.to_str().unwrap(), &|_| {}).unwrap();
+    pub_engine.set_folder_sync(pub_folder, crate::sync::FolderSyncMode::Publisher, false).unwrap();
+    barrier(&pub_engine);
+    let r1 = pub_engine.publish_folder_sync(pub_folder, "0.7.0").unwrap();
+    assert_eq!(r1.revision, 1);
+    let manifest = pub_engine.find_shared_manifest(&share).unwrap().expect("manifest.json created");
+    assert_eq!(manifest.revision, 1);
+    assert_eq!(manifest.file_count, 2);
+
+    // Re-indexing publisher must NEVER index `.zoria-index/*`.
+    pub_engine.reindex(Some(pub_folder)).unwrap();
+    barrier(&pub_engine);
+    assert_eq!(pub_engine.document_count().unwrap(), 2);
+
+    // Machine 2: Subscriber joins the same share without scanning/OCR'ing.
+    let sub_engine = test_engine(&dir.path().join("sub-data"));
+    let sub_folder = sub_engine.add_folder_subscriber(share.to_str().unwrap(), None, false).unwrap();
+    barrier(&sub_engine);
+    assert_eq!(sub_folder.sync_mode, crate::sync::FolderSyncMode::Subscriber);
+    assert_eq!(sub_engine.search(&request("kurumsal", 10, 0)).unwrap().total, 1);
+    assert_eq!(sub_engine.search(&request("benzersizkelime", 10, 0)).unwrap().total, 1);
+
+    // Machine 1 adds a new file, updates one, deletes one -> publishes compact delta revision 2.
+    std::fs::write(share.join("yeni.txt"), "ikinci dalga delta icerigi").unwrap();
+    std::fs::remove_file(share.join("silinecek.txt")).unwrap();
+    pub_engine.reindex(Some(pub_folder)).unwrap();
+    barrier(&pub_engine);
+    let manifest2 = pub_engine.find_shared_manifest(&share).unwrap().expect("updated manifest");
+    assert!(manifest2.revision >= 2, "auto-publish produced delta revision: {:?}", manifest2);
+    assert!(!manifest2.deltas.is_empty(), "delta pack created");
+
+    // Machine 2 pulls ONLY the delta incrementally (no full rebuild).
+    let sync = sub_engine.sync_folder(sub_folder.id).unwrap();
+    assert!(!sync.up_to_date);
+    assert!(!sync.compacted, "incremental delta path");
+    assert_eq!(sync.revision, manifest2.revision);
+    assert_eq!(sub_engine.search(&request("delta", 10, 0)).unwrap().total, 1);
+    assert_eq!(sub_engine.search(&request("benzersizkelime", 10, 0)).unwrap().total, 0);
+
+    // Second sync when nothing changed is an instant no-op.
+    let noop = sub_engine.sync_folder(sub_folder.id).unwrap();
+    assert!(noop.up_to_date);
+}

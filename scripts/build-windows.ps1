@@ -1,3 +1,6 @@
+param(
+    [switch]$Portable
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -59,6 +62,29 @@ try {
         }
     }
     Write-Output "Release privacy check passed: no Windows user-profile paths."
+
+    if ($Portable) {
+        $pkg = Get-Content (Join-Path $root "package.json") -Raw | ConvertFrom-Json
+        $ver = $pkg.version
+        $stage = Join-Path $targetDir "release\portable-stage"
+        if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        Copy-Item -Force $binary (Join-Path $stage "zoria-arsiv.exe")
+        Copy-Item -Force (Join-Path $vcrt "*.dll") $stage
+        foreach ($sub in @("pdfium", "tessdata", "bin", "models", "ort", "licenses")) {
+            $src = Join-Path $root "resources\$sub"
+            if (Test-Path $src) {
+                Copy-Item -Recurse -Force $src (Join-Path $stage $sub)
+            }
+        }
+        Copy-Item -Force (Join-Path $root "LICENSE") (Join-Path $stage "licenses\LICENSE.txt")
+        "portable" | Set-Content -Path (Join-Path $stage "portable.flag") -Encoding ASCII
+        $zipPath = Join-Path $targetDir "release\ZoriaArsiv-$ver-Portable-x64.zip"
+        if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+        Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+        Remove-Item -Recurse -Force $stage
+        Write-Output "Portable ZIP ready: $zipPath"
+    }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location

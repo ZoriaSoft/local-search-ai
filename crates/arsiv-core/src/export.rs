@@ -334,6 +334,8 @@ mod tests {
             failed_pages: 0,
             semantic_only: false,
             name_only: false,
+            hit_count: 1,
+            matched_pages: 1,
             score: 1.0,
             snippets: vec![Snippet { page: Some(1), text: snippet.into(), highlights: vec![] }],
         }

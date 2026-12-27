@@ -23,6 +23,20 @@
 //! and quoted phrases, operators and excluded parts removed) and the
 //! document-level constraints the engine applies to every result.
 
+/// Boolean AST for grouped queries like `(kira VEYA depozito) VE 2024 DEĞİL taslak`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BooleanExpr {
+    And(Vec<BooleanExpr>),
+    Or(Vec<BooleanExpr>),
+    Not(Box<BooleanExpr>),
+    Term(String),
+    Phrase(String),
+    Near(String, String, u32),
+    Wildcard(String),
+    Regex(String),
+    Field(FieldFilter),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryConstraints {
     /// Each entry: one word or a phrase (raw text, folded by the index).
@@ -32,10 +46,14 @@ pub struct QueryConstraints {
     pub near: Vec<(String, String, u32)>,
     /// Patterns with `*` / `?` that must match a word.
     pub wildcards: Vec<String>,
+    /// Regex patterns `/.../` that must match the document.
+    pub regexes: Vec<String>,
     /// `ad:`, `tür:`, `tarih:` … every one must hold.
     pub fields: Vec<FieldFilter>,
     /// `-ad:`, `-klasör:` … none may hold.
     pub excluded_fields: Vec<FieldFilter>,
+    /// Optional parenthesized Boolean expression tree (evaluated at document level).
+    pub expr: Option<BooleanExpr>,
 }
 
 impl QueryConstraints {
@@ -44,8 +62,10 @@ impl QueryConstraints {
             && self.excluded.is_empty()
             && self.near.is_empty()
             && self.wildcards.is_empty()
+            && self.regexes.is_empty()
             && self.fields.is_empty()
             && self.excluded_fields.is_empty()
+            && self.expr.is_none()
     }
 }
 
@@ -186,12 +206,17 @@ fn synonym_suffix(word: &str) -> Option<&str> {
 enum Token {
     Word(String),
     Phrase(String),
+    Regex(String),
+    LParen,
+    RParen,
 }
 
 impl Token {
     fn raw(&self) -> &str {
         match self {
-            Token::Word(w) | Token::Phrase(w) => w,
+            Token::Word(w) | Token::Phrase(w) | Token::Regex(w) => w,
+            Token::LParen => "(",
+            Token::RParen => ")",
         }
     }
 
@@ -199,8 +224,24 @@ impl Token {
         match self {
             Token::Word(w) => w.clone(),
             Token::Phrase(p) => format!("\"{p}\""),
+            Token::Regex(_) | Token::LParen | Token::RParen => String::new(),
         }
     }
+}
+
+const MAX_REGEX_LEN: usize = 128;
+
+/// `/pattern/` token: starts and ends with `/`, non-empty, bounded length,
+/// no double-slash URL scheme (`http://`).
+fn parse_regex_token(word: &str) -> Option<&str> {
+    if word.len() < 3 || word.len() > MAX_REGEX_LEN + 2 {
+        return None;
+    }
+    let inner = word.strip_prefix('/')?.strip_suffix('/')?;
+    if inner.is_empty() || inner.starts_with('/') {
+        return None;
+    }
+    Some(inner)
 }
 
 const MAX_NEAR: u32 = 100;
@@ -237,17 +278,22 @@ fn lex(query: &str) -> Vec<(Option<char>, Token)> {
             chars.next();
             continue;
         }
+        if c == '(' || c == ')' {
+            chars.next();
+            out.push((None, if c == '(' { Token::LParen } else { Token::RParen }));
+            continue;
+        }
         let mut sign = None;
         if c == '-' || c == '+' {
             chars.next();
             match chars.peek() {
-                // A sign applies to a word or a quote, never to a number
+                // A sign applies to a word, quote, regex or group, never to a number
                 // ("-5 derece") or a lone dash.
-                Some(&next) if next.is_alphabetic() || next == '"' => sign = Some(c),
+                Some(&next) if next.is_alphabetic() || next == '"' || next == '/' || next == '(' => sign = Some(c),
                 Some(&next) if !next.is_whitespace() => {
                     let mut word = String::from(c);
                     while let Some(&ch) = chars.peek() {
-                        if ch.is_whitespace() || ch == '"' {
+                        if ch.is_whitespace() || ch == '"' || ch == '(' || ch == ')' {
                             break;
                         }
                         word.push(ch);
@@ -258,6 +304,11 @@ fn lex(query: &str) -> Vec<(Option<char>, Token)> {
                 }
                 _ => continue,
             }
+        }
+        if chars.peek() == Some(&'(') {
+            chars.next();
+            out.push((sign, Token::LParen));
+            continue;
         }
         if chars.peek() == Some(&'"') {
             chars.next();
@@ -283,14 +334,18 @@ fn lex(query: &str) -> Vec<(Option<char>, Token)> {
         }
         let mut word = String::new();
         while let Some(&ch) = chars.peek() {
-            if ch.is_whitespace() || ch == '"' {
+            if ch.is_whitespace() || ch == '"' || ch == '(' || ch == ')' {
                 break;
             }
             word.push(ch);
             chars.next();
         }
         if !word.is_empty() {
-            out.push((sign, Token::Word(word)));
+            if let Some(pattern) = parse_regex_token(&word) {
+                out.push((sign, Token::Regex(pattern.to_string())));
+            } else {
+                out.push((sign, Token::Word(word)));
+            }
         }
     }
     out
@@ -305,8 +360,198 @@ fn wildcard_stem(word: &str) -> &str {
     word.split(['*', '?']).next().unwrap_or("")
 }
 
+fn has_balanced_parens(tokens: &[(Option<char>, Token)]) -> bool {
+    let mut depth = 0i32;
+    let mut saw = false;
+    for (_, tok) in tokens {
+        match tok {
+            Token::LParen => {
+                saw = true;
+                depth += 1;
+            }
+            Token::RParen => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw && depth == 0
+}
+
+struct AstParser<'a> {
+    tokens: &'a [(Option<char>, Token)],
+    pos: usize,
+    text: Vec<String>,
+    extra: Vec<ExtraTerm>,
+    regexes: Vec<String>,
+}
+
+impl<'a> AstParser<'a> {
+    fn peek(&self) -> Option<&'a (Option<char>, Token)> {
+        self.tokens.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Option<BooleanExpr> {
+        let mut items = vec![self.parse_and()?];
+        while let Some((None, Token::Word(w))) = self.peek() {
+            if !is_or(w) {
+                break;
+            }
+            self.pos += 1;
+            if let Some(next) = self.parse_and() {
+                items.push(next);
+            }
+        }
+        Some(if items.len() == 1 { items.pop().unwrap() } else { BooleanExpr::Or(items) })
+    }
+
+    fn parse_and(&mut self) -> Option<BooleanExpr> {
+        let mut items = vec![self.parse_unary(false)?];
+        loop {
+            match self.peek() {
+                None | Some((_, Token::RParen)) => break,
+                Some((None, Token::Word(w))) if is_or(w) => break,
+                Some((None, Token::Word(w))) if is_and(w) => {
+                    self.pos += 1;
+                    if let Some(next) = self.parse_unary(false) {
+                        items.push(next);
+                    }
+                }
+                _ => {
+                    if let Some(next) = self.parse_unary(false) {
+                        items.push(next);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(if items.len() == 1 { items.pop().unwrap() } else { BooleanExpr::And(items) })
+    }
+
+    fn parse_unary(&mut self, negated: bool) -> Option<BooleanExpr> {
+        if let Some((None, Token::Word(w))) = self.peek() {
+            if is_not(w) {
+                self.pos += 1;
+                return self.parse_unary(!negated).map(|e| BooleanExpr::Not(Box::new(e)));
+            }
+        }
+        if let Some((Some('-'), _)) = self.peek() {
+            // Sign is handled inside parse_primary for this single atom/group.
+            return self.parse_primary(true).map(|e| BooleanExpr::Not(Box::new(e)));
+        }
+        self.parse_primary(negated)
+    }
+
+    fn parse_primary(&mut self, negated: bool) -> Option<BooleanExpr> {
+        let (sign, tok) = self.peek()?;
+        let is_neg = negated || *sign == Some('-');
+        match tok {
+            Token::LParen => {
+                self.pos += 1;
+                let inner = self.parse_or();
+                if matches!(self.peek(), Some((_, Token::RParen))) {
+                    self.pos += 1;
+                }
+                inner
+            }
+            Token::RParen => None,
+            Token::Regex(pattern) => {
+                let pat = pattern.clone();
+                self.pos += 1;
+                if !is_neg {
+                    push_unique(&mut self.regexes, pat.clone());
+                }
+                Some(BooleanExpr::Regex(pat))
+            }
+            Token::Phrase(phrase) => {
+                let p = phrase.clone();
+                self.pos += 1;
+                if !is_neg {
+                    self.text.push(format!("\"{p}\""));
+                }
+                Some(BooleanExpr::Phrase(p))
+            }
+            Token::Word(word) => {
+                // Check field filter (`ad:kira`, `konu:"kira artışı"`).
+                if let Some((name, value)) = word.split_once(':') {
+                    if let Some(key) = field_key(name) {
+                        let (value, used) = match (value.is_empty(), self.tokens.get(self.pos + 1)) {
+                            (true, Some((None, Token::Phrase(phrase)))) => (phrase.clone(), 2),
+                            _ => (value.to_string(), 1),
+                        };
+                        if let Some(filter) = field_filter(key, &value) {
+                            self.pos += used;
+                            return Some(BooleanExpr::Field(filter));
+                        }
+                    }
+                }
+                // Check proximity: `a YAKIN/5 b`.
+                if let (Some((None, Token::Word(op))), Some((_, next))) =
+                    (self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2))
+                {
+                    if let Some(distance) = near_distance(op) {
+                        let left = word.clone();
+                        let right = next.raw().to_string();
+                        self.pos += 3;
+                        if !is_neg {
+                            self.text.push(left.clone());
+                            self.text.push(right.clone());
+                        }
+                        return Some(BooleanExpr::Near(left, right, distance));
+                    }
+                }
+                let w = word.clone();
+                self.pos += 1;
+                if let Some((base, dist)) = fuzzy_suffix(&w) {
+                    if !is_neg {
+                        self.extra.push(ExtraTerm::Fuzzy(base.to_string(), dist));
+                        self.text.push(base.to_string());
+                    }
+                    return Some(BooleanExpr::Term(base.to_string()));
+                }
+                if let Some(base) = synonym_suffix(&w) {
+                    if !is_neg {
+                        self.extra.push(ExtraTerm::Synonyms(base.to_string()));
+                        self.text.push(base.to_string());
+                    }
+                    return Some(BooleanExpr::Term(base.to_string()));
+                }
+                if has_wildcard(&w) {
+                    let stem = wildcard_stem(&w);
+                    if !is_neg && stem.chars().count() >= 2 {
+                        self.text.push(stem.to_string());
+                    }
+                    return Some(BooleanExpr::Wildcard(w));
+                }
+                if !is_neg {
+                    self.text.push(w.clone());
+                }
+                Some(BooleanExpr::Term(w))
+            }
+        }
+    }
+}
+
 pub fn parse(query: &str) -> ParsedQuery {
     let tokens = lex(query);
+    if has_balanced_parens(&tokens) {
+        let mut parser = AstParser {
+            tokens: &tokens,
+            pos: 0,
+            text: Vec::new(),
+            extra: Vec::new(),
+            regexes: Vec::new(),
+        };
+        if let Some(expr) = parser.parse_or() {
+            let mut constraints = QueryConstraints { expr: Some(expr), ..QueryConstraints::default() };
+            constraints.regexes = parser.regexes;
+            return ParsedQuery { text: parser.text.join(" "), constraints, extra: parser.extra };
+        }
+    }
     let mut constraints = QueryConstraints::default();
     let mut extra: Vec<ExtraTerm> = Vec::new();
     let mut text: Vec<String> = Vec::new();
@@ -318,7 +563,30 @@ pub fn parse(query: &str) -> ParsedQuery {
     let mut pending_not = false;
     while i < tokens.len() {
         let (sign, token) = &tokens[i];
+        if matches!(token, Token::LParen | Token::RParen) {
+            i += 1;
+            continue;
+        }
         let raw = token.raw();
+        if let Token::Regex(pattern) = token {
+            operator = true;
+            let excluded = *sign == Some('-') || pending_not;
+            pending_not = false;
+            pending_and = false;
+            if excluded {
+                // Negated regex expressed as AST Not(Regex).
+                let not_rx = BooleanExpr::Not(Box::new(BooleanExpr::Regex(pattern.clone())));
+                constraints.expr = Some(match constraints.expr.take() {
+                    Some(prev) => BooleanExpr::And(vec![prev, not_rx]),
+                    None => not_rx,
+                });
+            } else {
+                push_unique(&mut constraints.regexes, pattern.clone());
+            }
+            last_kept = None;
+            i += 1;
+            continue;
+        }
         if sign.is_none() {
             if let Token::Word(word) = token {
                 if is_and(word) {
@@ -555,5 +823,27 @@ mod tests {
             assert!(parsed.constraints.is_empty(), "{query}: {parsed:?}");
             assert_eq!(parsed.text, query);
         }
+    }
+
+    #[test]
+    fn parenthesized_boolean_ast_and_regex_tokens() {
+        let parsed = parse("(kira VEYA depozito) VE (2024 VEYA 2025) DEĞİL taslak");
+        assert!(parsed.constraints.expr.is_some());
+        assert_eq!(
+            parsed.constraints.expr,
+            Some(BooleanExpr::And(vec![
+                BooleanExpr::Or(vec![BooleanExpr::Term("kira".into()), BooleanExpr::Term("depozito".into())]),
+                BooleanExpr::Or(vec![BooleanExpr::Term("2024".into()), BooleanExpr::Term("2025".into())]),
+                BooleanExpr::Not(Box::new(BooleanExpr::Term("taslak".into()))),
+            ]))
+        );
+        assert!(parsed.text.contains("kira") && parsed.text.contains("depozito") && !parsed.text.contains("taslak"));
+
+        let rx = parse("fatura /TR\\d{2}\\s?\\d{4}/ /E-\\d+-\\d+/");
+        assert_eq!(rx.text, "fatura");
+        assert_eq!(rx.constraints.regexes, [r"TR\d{2}\s?\d{4}", r"E-\d+-\d+"]);
+        // Dates with slashes and URLs are not mistaken for regex tokens.
+        let date = parse("12/03/2024 https://ornek.com/a");
+        assert!(date.constraints.regexes.is_empty());
     }
 }

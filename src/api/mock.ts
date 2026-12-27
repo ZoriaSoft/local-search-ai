@@ -52,7 +52,7 @@ function mockPack(path: string, sourceFolder: string, fileCount: number): PackIn
     sourceFolder,
     fileCount,
     sizeBytes: fileCount * 61_000,
-    appVersion: "0.6.0",
+    appVersion: "0.9.0",
   };
 }
 const NOW = Math.floor(Date.now() / 1000);
@@ -273,6 +273,13 @@ function sortMock<T extends { d: { path: string; modified: number; size: number 
 }
 
 export function createMockBackend(): Backend {
+  let intranetUpdateDirValue: string | null = null;
+  let customSynonymsValue = "";
+  let officeImageOcrValue = true;
+  let rerankDirValue: string | null = null;
+  let rerankEnabledValue = false;
+  let llmServerValue: string | null = null;
+  let llmModelValue: string | null = null;
   let ocr: OcrLanguageInfo = {
     language: new URLSearchParams(location.search).get("ocr") ?? "tur",
     available: ["tur", "eng", "tur+eng"],
@@ -387,7 +394,7 @@ export function createMockBackend(): Backend {
 
   return {
     appInfo: async (): Promise<AppInfo> => ({
-      version: "0.6.0",
+      version: "0.9.0",
       ocrReady: !new URLSearchParams(location.search).has("noocr"),
       ocrDetail: new URLSearchParams(location.search).has("noocr")
         ? "Tesseract model not found: C:\\Program Files\\Zoria Arşiv\\tessdata\\tur.traineddata"
@@ -411,6 +418,141 @@ export function createMockBackend(): Backend {
     },
     findFolderPack: async (folderPath) =>
       /ortak/i.test(folderPath) ? mockPack(`${folderPath}\\${PACK_FILE_NAME}`, "Z:\\Ortak Arşiv", 41_812) : null,
+    findSharedManifest: async (folderPath) =>
+      /ortak/i.test(folderPath)
+        ? {
+            format: 1,
+            packFormat: 2,
+            revision: 4,
+            baseRevision: 1,
+            baseFile: "base-000001.zarsiv",
+            deltas: [],
+            updatedAt: NOW - 1200,
+            publisher: "ARSIV-ANA-PC",
+            sourceFolder: folderPath,
+            fileCount: 41_812,
+            ocrLanguage: "tur",
+            vectorId: "embeddinggemma-2-q4-768/chunk400-80",
+            extractVersion: 2,
+            appVersion: "0.7.0",
+          }
+        : null,
+    addFolderSubscriber: async (path, kinds, checkAcl) => {
+      const folder: FolderInfo = {
+        id: nextId++, path, fileCount: 0, indexedCount: 0, failedCount: 0, lowConfidenceCount: 0, partialCount: 0,
+        lastScan: NOW - 600, missing: false, kinds: FILE_KINDS.filter((k) => kinds.includes(k)),
+        syncMode: "subscriber", syncRevision: 4, syncLastAt: NOW, syncCheckAcl: checkAcl,
+      };
+      folders = [...folders, folder];
+      return folder;
+    },
+    setFolderSync: async (id, mode, checkAcl) => {
+      folders = folders.map((f) => (f.id === id ? { ...f, syncMode: mode, syncCheckAcl: checkAcl } : f));
+      const found = folders.find((f) => f.id === id);
+      if (!found) throw { code: "folder_missing", message: String(id) };
+      return found;
+    },
+    publishFolderSync: async (id) => {
+      const found = folders.find((f) => f.id === id);
+      if (!found) throw { code: "folder_missing", message: String(id) };
+      const next = (found.syncRevision ?? 0) + 1;
+      folders = folders.map((f) => (f.id === id ? { ...f, syncRevision: next, syncLastAt: NOW } : f));
+      return { mode: "publisher", revision: next, upserted: found.indexedCount, deleted: 0, compacted: next === 1, upToDate: false };
+    },
+    syncFolder: async (id) => {
+      const found = folders.find((f) => f.id === id);
+      if (!found) throw { code: "folder_missing", message: String(id) };
+      return { mode: "subscriber", revision: found.syncRevision ?? 1, upserted: 0, deleted: 0, compacted: false, upToDate: true };
+    },
+    intranetUpdateDir: async () => intranetUpdateDirValue,
+    setIntranetUpdateDir: async (dir) => {
+      intranetUpdateDirValue = dir?.trim() || null;
+      return intranetUpdateDirValue;
+    },
+    listDuplicates: async () => [],
+    customSynonyms: async () => customSynonymsValue,
+    setCustomSynonyms: async (text) => {
+      customSynonymsValue = text;
+      return customSynonymsValue;
+    },
+    officeImageOcr: async () => officeImageOcrValue,
+    setOfficeImageOcr: async (enabled) => {
+      officeImageOcrValue = enabled;
+      return officeImageOcrValue;
+    },
+    rerankStatus: async () => ({
+      configured: Boolean(rerankDirValue),
+      enabled: rerankEnabledValue,
+      ready: Boolean(rerankDirValue),
+      modelDir: rerankDirValue,
+      detail: rerankDirValue ? "Mock reranker ready" : "Reranker model folder is not configured",
+    }),
+    setReranker: async (modelDir, enabled) => {
+      rerankDirValue = modelDir?.trim() || null;
+      rerankEnabledValue = enabled && Boolean(rerankDirValue);
+      return {
+        configured: Boolean(rerankDirValue),
+        enabled: rerankEnabledValue,
+        ready: Boolean(rerankDirValue),
+        modelDir: rerankDirValue,
+        detail: rerankDirValue ? "Mock reranker ready" : "Reranker model folder is not configured",
+      };
+    },
+    llmStatus: async () => {
+      const ready = Boolean(llmServerValue && llmModelValue);
+      return {
+        configured: ready,
+        ready,
+        running: false,
+        serverPath: llmServerValue,
+        modelPath: llmModelValue,
+        modelName: llmModelValue ? (llmModelValue.split(/[\\/]/).pop() ?? llmModelValue) : null,
+        detail: ready ? "Mock local LLM ready" : "Local AI model is not configured",
+      };
+    },
+    setLlmConfig: async (config) => {
+      llmServerValue = config.serverPath?.trim() || null;
+      llmModelValue = config.modelPath?.trim() || null;
+      const ready = Boolean(llmServerValue && llmModelValue);
+      return {
+        configured: ready,
+        ready,
+        running: false,
+        serverPath: llmServerValue,
+        modelPath: llmModelValue,
+        modelName: llmModelValue ? (llmModelValue.split(/[\\/]/).pop() ?? llmModelValue) : null,
+        detail: ready ? "Mock local LLM ready" : "Local AI model is not configured",
+      };
+    },
+    summarizeDocument: async (path) => {
+      await delay(250);
+      const name = path.split(/[\\/]/).pop() ?? path;
+      return {
+        text: `- ${name} belge özeti [Sayfa 1]`,
+        citations: [{ path, fileName: name, page: 0 }],
+        model: llmModelValue ?? "mock-gguf",
+        tookMs: 250,
+        notFound: false,
+      };
+    },
+    askDocuments: async (paths, question) => {
+      await delay(250);
+      const first = paths[0] ?? "";
+      const name = first.split(/[\\/]/).pop() ?? first;
+      return {
+        text: `"${question}" için kaynaklı yanıt [${name}, Sayfa 1].`,
+        citations: first ? [{ path: first, fileName: name, page: 0 }] : [],
+        model: llmModelValue ?? "mock-gguf",
+        tookMs: 250,
+        notFound: false,
+      };
+    },
+    translateNaturalQuery: async (prompt) => {
+      await delay(200);
+      return { query: prompt, raw: prompt, model: llmModelValue ?? "mock-gguf", tookMs: 200 };
+    },
+    pickFile: async (label) => window.prompt(label, "") || null,
+    pickSingleFolder: async () => window.prompt("Klasör yolu", "\\\\sunucu\\Kurulum\\ZoriaArsiv"),
     pickPack: async () => {
       const path = window.prompt("Dizin dosyası", "D:\\Yedek\\Ortak Arşiv.zarsiv");
       return path ? mockPack(path, "\\\\sunucu\\ortak\\Arşiv", 12_406) : null;
@@ -542,6 +684,9 @@ export function createMockBackend(): Backend {
       const all = sortMock([...named.map((d) => ({ d, score: 0, best: 0, nameOnly: true })), ...scored.map((x) => ({ ...x, nameOnly: false }))], request.sort);
       const page = all.slice(request.offset, request.offset + request.limit).map(({ d, score, best, nameOnly }) => {
         const text = nameOnly ? "" : (d.pages[best]?.text ?? "").replace(/\s+/g, " ");
+        const pageHitCounts = nameOnly ? [] : d.pages.map((p) => matchRanges(p.text, terms).length);
+        const hitCount = pageHitCounts.reduce((a, b) => a + b, 0);
+        const matchedPages = pageHitCounts.filter((n) => n > 0).length;
         return {
           path: d.path,
           fileName: d.path.split("\\").pop() ?? d.path,
@@ -555,6 +700,8 @@ export function createMockBackend(): Backend {
           failedPages: d.pages.filter(isFailed).length,
           semanticOnly: false,
           nameOnly,
+          hitCount,
+          matchedPages,
           score,
           snippets: text ? [{ page: best, text, highlights: matchRanges(text, terms) }] : [],
         } satisfies SearchHit;

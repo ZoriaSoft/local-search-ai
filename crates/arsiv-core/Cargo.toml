@@ -23,6 +23,7 @@ notify-debouncer-full.workspace = true
 pdfium-render.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
+regex.workspace = true
 rusqlite.workspace = true
 rust-stemmers.workspace = true
 serde.workspace = true

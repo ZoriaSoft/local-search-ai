@@ -8,10 +8,11 @@ use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::model::{FileKind, PageText, TextSource};
+use crate::model::{decode_word_boxes, encode_word_boxes, FileKind, PageText, TextSource, WordBox};
 use crate::schedule::FolderSchedule;
+use crate::sync::FolderSyncMode;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +39,28 @@ pub struct FolderInfo {
     /// Timed updates instead of live watching; `None` = live.
     #[serde(default)]
     pub schedule: Option<FolderSchedule>,
+    /// Intranet shared-index role: `local`, `publisher` or `subscriber`.
+    #[serde(default)]
+    pub sync_mode: FolderSyncMode,
+    /// Last published or applied `.zoria-index` revision (`0` = never synced).
+    #[serde(default)]
+    pub sync_revision: u64,
+    /// Unix seconds of the last successful publish or subscriber sync.
+    #[serde(default)]
+    pub sync_last_at: Option<i64>,
+    /// Subscriber option: hide search results the current Windows user cannot
+    /// read on disk (protects mixed-ACL shared folders).
+    #[serde(default)]
+    pub sync_check_acl: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub content_hash: String,
+    pub size: i64,
+    pub wasted_bytes: i64,
+    pub paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,6 +182,26 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN author TEXT;
      ALTER TABLE files ADD COLUMN title TEXT;
      ALTER TABLE files ADD COLUMN meta_read INTEGER NOT NULL DEFAULT 0;",
+    // 15: OCR word bounding boxes persisted on scanned pages so "Sayfa"
+    // match highlights appear without re-running Tesseract.
+    "ALTER TABLE pages ADD COLUMN words BLOB;",
+    // 16: Intranet shared delta-index sync roles (`local`, `publisher`,
+    // `subscriber`), last synced revision, optional ACL filter and publisher
+    // snapshot state for computing compact delta packs.
+    "ALTER TABLE folders ADD COLUMN sync_mode TEXT NOT NULL DEFAULT 'local';
+     ALTER TABLE folders ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE folders ADD COLUMN sync_last_at INTEGER;
+     ALTER TABLE folders ADD COLUMN sync_check_acl INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE sync_state(
+       folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+       rel TEXT NOT NULL,
+       size INTEGER NOT NULL,
+       modified INTEGER NOT NULL,
+       modified_subsec INTEGER,
+       indexed_at INTEGER NOT NULL,
+       embedded INTEGER NOT NULL,
+       PRIMARY KEY(folder_id, rel)
+     );",
 ];
 
 /// Bump when extraction learns to read files it used to fail on; every
@@ -258,6 +301,13 @@ pub struct Catalog {
     /// File names folded for `files_named`, kept until the catalog changes:
     /// reading and folding every row took ~160 ms per search at 100k files.
     names: RefCell<Option<NameCache>>,
+    /// Size and modification time of every file, cached until the catalog changes.
+    sort_keys: RefCell<Option<SortKeyCache>>,
+}
+
+struct SortKeyCache {
+    stamp: (i64, i64),
+    keys: HashMap<String, (i64, i64)>,
 }
 
 struct NameCache {
@@ -308,7 +358,7 @@ impl Catalog {
                size INTEGER NOT NULL, modified INTEGER NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL);",
         )?;
         migrate(&mut db)?;
-        Ok(Self { db, names: RefCell::new(None) })
+        Ok(Self { db, names: RefCell::new(None), sort_keys: RefCell::new(None) })
     }
 
     #[cfg(test)]
@@ -415,10 +465,15 @@ impl Catalog {
                (SELECT COUNT(*) FROM files WHERE folder_id=f.id AND failed_pages>0),
                f.kinds,
                (SELECT COUNT(*) FROM files WHERE folder_id=f.id AND embedded=0),
-               f.schedule
+               f.schedule,
+               f.sync_mode,
+               f.sync_revision,
+               f.sync_last_at,
+               f.sync_check_acl
              FROM folders f ORDER BY f.path COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], |r| {
+            let mode: String = r.get(11)?;
             Ok(FolderInfo {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -432,6 +487,10 @@ impl Catalog {
                 kinds: decode_kinds(r.get::<_, Option<String>>(8)?.as_deref()),
                 pending_embed_count: r.get(9)?,
                 schedule: FolderSchedule::decode(r.get::<_, Option<String>>(10)?.as_deref()),
+                sync_mode: FolderSyncMode::parse(&mode).unwrap_or_default(),
+                sync_revision: r.get::<_, i64>(12)?.max(0) as u64,
+                sync_last_at: r.get(13)?,
+                sync_check_acl: r.get::<_, i64>(14)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -466,16 +525,348 @@ impl Catalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Indexed files belonging to one registered folder.
+    pub fn paths_in_folder(&self, folder_id: i64) -> Result<HashSet<String>> {
+        let mut statement = self.db.prepare("SELECT path FROM files WHERE folder_id = ?1")?;
+        let rows = statement.query_map([folder_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Indexed files whose stored page text matches a compiled multi-token
+    /// regex (e.g. `/E-\d+-\d+/`, `/TR\d{2}\s?\d{4}/`).
+    pub fn paths_matching_regex(&self, re: &regex::Regex) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let mut statement = self.db.prepare("SELECT path, text FROM pages WHERE error IS NULL")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if out.contains(&path) {
+                continue;
+            }
+            let text: String = row.get(1)?;
+            if re.is_match(&text) {
+                out.insert(path);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Groups of identical files (`content_hash`) with 2 or more copies across
+    /// the archive, largest wasted space first.
+    pub fn duplicates(&self) -> Result<Vec<DuplicateGroup>> {
+        let mut stmt = self.db.prepare(
+            "SELECT content_hash, MAX(size) AS sz, COUNT(*) AS cnt
+               FROM files
+              WHERE content_hash IS NOT NULL AND content_hash <> '' AND size > 0
+              GROUP BY content_hash
+             HAVING cnt > 1
+              ORDER BY (cnt - 1) * sz DESC
+              LIMIT 500",
+        )?;
+        let hashes: Vec<(String, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut by_hash = self.db.prepare("SELECT path FROM files WHERE content_hash = ?1 ORDER BY path")?;
+        let mut out = Vec::with_capacity(hashes.len());
+        for (content_hash, size, count) in hashes {
+            let paths: Vec<String> = by_hash
+                .query_map([&content_hash], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if paths.len() > 1 {
+                out.push(DuplicateGroup {
+                    content_hash,
+                    size,
+                    wasted_bytes: size.saturating_mul((count - 1).max(0)),
+                    paths,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_schedule_last(&self, id: i64, at: i64) -> Result<()> {
         self.db.execute("UPDATE folders SET schedule_last=?2 WHERE id=?1", params![id, at])?;
         Ok(())
     }
 
-    /// Folders updated live (watched, scanned at start-up): no schedule.
+    /// Folders updated live (watched, scanned at start-up): no schedule and
+    /// not a read-only subscriber (subscribers only pull from `.zoria-index`).
     pub fn live_folder_ids(&self) -> Result<Vec<(i64, String)>> {
-        let ids = self.folder_ids()?;
-        let timed: HashSet<i64> = self.folder_schedules()?.into_iter().map(|(id, _, _)| id).collect();
-        Ok(ids.into_iter().filter(|(id, _)| !timed.contains(id)).collect())
+        let mut statement = self.db.prepare("SELECT id, path, schedule FROM folders WHERE sync_mode <> 'subscriber' ORDER BY id")?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, path, schedule) = row?;
+            if FolderSchedule::decode(schedule.as_deref()).is_none() {
+                out.push((id, path));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_folder_sync(&self, id: i64, mode: FolderSyncMode, check_acl: bool) -> Result<bool> {
+        let updated = self.db.execute(
+            "UPDATE folders SET sync_mode=?2, sync_check_acl=?3 WHERE id=?1",
+            params![id, mode.as_str(), i64::from(check_acl)],
+        )?;
+        if updated == 1 && mode != FolderSyncMode::Publisher {
+            let _ = self.db.execute("DELETE FROM sync_state WHERE folder_id=?1", [id]);
+        }
+        Ok(updated == 1)
+    }
+
+    pub fn folder_sync(&self, id: i64) -> Result<Option<(FolderSyncMode, u64, bool)>> {
+        self.db
+            .query_row(
+                "SELECT sync_mode, sync_revision, sync_check_acl FROM folders WHERE id=?1",
+                [id],
+                |r| {
+                    let mode: String = r.get(0)?;
+                    Ok((
+                        FolderSyncMode::parse(&mode).unwrap_or_default(),
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_folder_sync_progress(&self, id: i64, revision: u64, at: i64, last_scan: Option<i64>) -> Result<()> {
+        if let Some(scan) = last_scan {
+            self.db.execute(
+                "UPDATE folders SET sync_revision=?2, sync_last_at=?3, last_scan=?4 WHERE id=?1",
+                params![id, revision as i64, at, scan],
+            )?;
+        } else {
+            self.db.execute(
+                "UPDATE folders SET sync_revision=?2, sync_last_at=?3 WHERE id=?1",
+                params![id, revision as i64, at],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn subscriber_folder_ids(&self) -> Result<Vec<(i64, String)>> {
+        let mut statement = self.db.prepare("SELECT id, path FROM folders WHERE sync_mode='subscriber' ORDER BY id")?;
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn publisher_folder_ids(&self) -> Result<Vec<(i64, String)>> {
+        let mut statement = self.db.prepare("SELECT id, path FROM folders WHERE sync_mode='publisher' ORDER BY id")?;
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Root paths of folders that requested per-hit NTFS read-access checks.
+    pub fn acl_checked_folders(&self) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare("SELECT path FROM folders WHERE sync_check_acl<>0")?;
+        let rows = statement.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Compares current indexed files of `folder_id` against the last published
+    /// `sync_state`, returning `(upserted_rels, deleted_rels)` with `/` separators.
+    pub fn diff_sync_state(&self, folder_id: i64, root: &str, kinds: &[FileKind]) -> Result<(Vec<String>, Vec<String>)> {
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let kinds = crate::pack::kind_list(kinds);
+        let rel = "replace(ltrim(substr(f.path, length(?1)+1), '/\\'), ?2, '/')";
+        let mut upserted = Vec::new();
+        {
+            let sql = format!(
+                "SELECT {rel}
+                   FROM files f
+                   LEFT JOIN sync_state s ON s.folder_id=f.folder_id AND s.rel={rel}
+                  WHERE f.folder_id=?3 AND substr(f.path, 1, length(?1))=?1 AND instr(?4, ','||f.kind||',')>0
+                    AND (s.rel IS NULL
+                         OR s.size<>f.size
+                         OR s.modified<>f.modified
+                         OR COALESCE(s.modified_subsec,-1)<>COALESCE(f.modified_subsec,-1)
+                         OR s.indexed_at<>f.indexed_at
+                         OR s.embedded<>f.embedded)"
+            );
+            let mut stmt = self.db.prepare(&sql)?;
+            for row in stmt.query_map(params![root, sep, folder_id, kinds], |r| r.get::<_, String>(0))? {
+                upserted.push(row?);
+            }
+        }
+        let mut deleted = Vec::new();
+        {
+            let sql = format!(
+                "SELECT s.rel FROM sync_state s
+                  WHERE s.folder_id=?3
+                    AND NOT EXISTS (
+                      SELECT 1 FROM files f
+                       WHERE f.folder_id=?3 AND substr(f.path, 1, length(?1))=?1
+                         AND instr(?4, ','||f.kind||',')>0
+                         AND {rel}=s.rel
+                    )"
+            );
+            let mut stmt = self.db.prepare(&sql)?;
+            for row in stmt.query_map(params![root, sep, folder_id, kinds], |r| r.get::<_, String>(0))? {
+                deleted.push(row?);
+            }
+        }
+        Ok((upserted, deleted))
+    }
+
+    /// Records the current files of `folder_id` into `sync_state` after a
+    /// successful base or delta publish.
+    pub fn snapshot_sync_state(&mut self, folder_id: i64, root: &str, kinds: &[FileKind]) -> Result<()> {
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let kinds = crate::pack::kind_list(kinds);
+        let rel = "replace(ltrim(substr(f.path, length(?1)+1), '/\\'), ?2, '/')";
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM sync_state WHERE folder_id=?1", [folder_id])?;
+        tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO sync_state(folder_id, rel, size, modified, modified_subsec, indexed_at, embedded)
+                 SELECT f.folder_id, {rel}, f.size, f.modified, f.modified_subsec, f.indexed_at, f.embedded
+                   FROM files f
+                  WHERE f.folder_id=?3 AND substr(f.path, 1, length(?1))=?1 AND instr(?4, ','||f.kind||',')>0"
+            ),
+            params![root, sep, folder_id, kinds],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears indexed files, failures and scan errors of `folder_id` while
+    /// keeping the `folders` row itself (used before a fresh base-pack sync).
+    pub fn clear_folder_records(&mut self, folder_id: i64) -> Result<Vec<String>> {
+        let paths = self.file_paths(folder_id)?;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM files WHERE folder_id=?1", [folder_id])?;
+        tx.execute("DELETE FROM failures WHERE folder_id=?1", [folder_id])?;
+        tx.execute("DELETE FROM scan_errors WHERE folder_id=?1", [folder_id])?;
+        tx.execute("UPDATE folders SET file_count=0 WHERE id=?1", [folder_id])?;
+        tx.commit()?;
+        Ok(paths)
+    }
+
+    /// Applies an incremental delta pack to `folder_id` in one transaction:
+    /// removes deleted files, replaces upserted files/pages/chunks, and
+    /// returns `(upserted_paths, deleted_paths)` for incremental index updates.
+    pub fn apply_delta_pack(
+        &mut self,
+        folder_id: i64,
+        delta_pack: &Path,
+        kinds: &[FileKind],
+        keep_vectors: bool,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let root = self.folder_path(folder_id)?.ok_or_else(|| anyhow!("folder vanished"))?;
+        self.db.execute("ATTACH DATABASE ?1 AS pack", [delta_pack.to_string_lossy()])?;
+        let result = self.apply_delta_pack_rows(folder_id, &root, kinds, keep_vectors);
+        let detached = self.db.execute("DETACH DATABASE pack", []);
+        let outcome = result?;
+        detached?;
+        Ok(outcome)
+    }
+
+    fn apply_delta_pack_rows(
+        &mut self,
+        folder_id: i64,
+        root: &str,
+        kinds: &[FileKind],
+        keep_vectors: bool,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let prefix = crate::pack::folder_prefix(root);
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let kinds = crate::pack::kind_list(kinds);
+        let path_expr = "(?1 || replace(x.rel, '/', ?2))";
+        let tx = self.db.transaction()?;
+        let has_deleted = pack_has_column(&tx, "deleted", "rel")?;
+        let mut deleted_paths = Vec::new();
+        if has_deleted {
+            let mut stmt = tx.prepare(&format!("SELECT {path_expr} FROM pack.deleted x"))?;
+            for row in stmt.query_map(params![prefix, sep], |r| r.get::<_, String>(0))? {
+                deleted_paths.push(row?);
+            }
+            for p in &deleted_paths {
+                tx.execute("DELETE FROM main.files WHERE path=?1 AND folder_id=?2", params![p, folder_id])?;
+                tx.execute("DELETE FROM main.failures WHERE path=?1 AND folder_id=?2", params![p, folder_id])?;
+            }
+        }
+        let mut upserted_paths = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {path_expr} FROM pack.files x WHERE instr(?3, ','||x.kind||',')>0"
+            ))?;
+            for row in stmt.query_map(params![prefix, sep, kinds], |r| r.get::<_, String>(0))? {
+                upserted_paths.push(row?);
+            }
+        }
+        for p in &upserted_paths {
+            tx.execute("DELETE FROM main.files WHERE path=?1", [p])?;
+            tx.execute("DELETE FROM main.failures WHERE path=?1", [p])?;
+        }
+        let has_meta = pack_has_column(&tx, "files", "meta_read")?;
+        let has_words = pack_has_column(&tx, "pages", "words")?;
+        if has_meta {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
+                        low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec,
+                        author, title, meta_read)
+                     SELECT {path_expr}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
+                            x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
+                            x.ocr_lang, x.modified_subsec, x.author, x.title, x.meta_read
+                       FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
+                ),
+                params![prefix, sep, folder_id, kinds, keep_vectors],
+            )?;
+        } else {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
+                        low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec)
+                     SELECT {path_expr}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
+                            x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
+                            x.ocr_lang, x.modified_subsec
+                       FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
+                ),
+                params![prefix, sep, folder_id, kinds, keep_vectors],
+            )?;
+        }
+        let owned = format!("EXISTS (SELECT 1 FROM main.files m WHERE m.path={path_expr} AND m.folder_id=?3)");
+        if has_words {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.pages(path, idx, text, source, confidence, error, chars, words)
+                     SELECT {path_expr}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text)), x.words
+                       FROM pack.pages x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        } else {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.pages(path, idx, text, source, confidence, error, chars)
+                     SELECT {path_expr}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text))
+                       FROM pack.pages x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        }
+        if keep_vectors {
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.chunks(path, idx, page, vector)
+                     SELECT {path_expr}, x.idx, x.page, x.vector FROM pack.chunks x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE folders SET file_count=(SELECT COUNT(*) FROM files WHERE folder_id=?1)
+                                         + (SELECT COUNT(*) FROM failures WHERE folder_id=?1)
+              WHERE id=?1",
+            [folder_id],
+        )?;
+        tx.commit()?;
+        Ok((upserted_paths, deleted_paths))
     }
 
     pub fn folder_ids(&self) -> Result<Vec<(i64, String)>> {
@@ -632,9 +1023,11 @@ impl Catalog {
             ],
         )?;
         {
-            let mut insert =
-                tx.prepare("INSERT INTO pages(path, idx, text, source, confidence, error, chars) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
+            let mut insert = tx.prepare(
+                "INSERT INTO pages(path, idx, text, source, confidence, error, chars, words) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
             for page in pages {
+                let words = page.words.as_deref().filter(|w| !w.is_empty()).map(encode_word_boxes);
                 insert.execute(params![
                     record.path,
                     page.index as i64,
@@ -643,6 +1036,7 @@ impl Catalog {
                     page.confidence,
                     page.error,
                     page.text.chars().count() as i64,
+                    words,
                 ])?;
             }
         }
@@ -819,13 +1213,21 @@ impl Catalog {
         Ok(paths)
     }
 
-    /// Indexed files whose file name contains every folded query word, with
-    /// their kind and modification time, for file-name search.
     /// Size and modification time of every file, for sorting results.
-    pub fn sort_keys(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
-        let mut statement = self.db.prepare_cached("SELECT path, size, modified FROM files")?;
-        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    /// Cached until the catalog changes (same stamp as `files_named`).
+    pub fn sort_keys(&self) -> Result<HashMap<String, (i64, i64)>> {
+        let stamp = (
+            self.db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?,
+            self.db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?,
+        );
+        let mut cache = self.sort_keys.borrow_mut();
+        if cache.as_ref().is_none_or(|cached| cached.stamp != stamp) {
+            let mut statement = self.db.prepare_cached("SELECT path, size, modified FROM files")?;
+            let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
+            let keys: HashMap<String, (i64, i64)> = rows.collect::<rusqlite::Result<_>>()?;
+            *cache = Some(SortKeyCache { stamp, keys });
+        }
+        Ok(cache.as_ref().map(|c| c.keys.clone()).unwrap_or_default())
     }
 
     pub fn files_named(&self, words: &[String]) -> Result<Vec<(String, FileKind, i64)>> {
@@ -892,27 +1294,55 @@ impl Catalog {
         // as a scan of the folder would spell them.
         let path = "(?1 || replace(x.rel, '/', ?2))";
         let tx = self.db.transaction()?;
-        let imported = tx.execute(
-            &format!(
-                "INSERT OR IGNORE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
-                    low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec)
-                 SELECT {path}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
-                        x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
-                        x.ocr_lang, x.modified_subsec
-                   FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
-            ),
-            params![prefix, sep, folder_id, kinds, keep_vectors],
-        )? as i64;
+        let has_meta = pack_has_column(&tx, "files", "meta_read")?;
+        let has_words = pack_has_column(&tx, "pages", "words")?;
+        let imported = if has_meta {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
+                        low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec,
+                        author, title, meta_read)
+                     SELECT {path}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
+                            x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
+                            x.ocr_lang, x.modified_subsec, x.author, x.title, x.meta_read
+                       FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
+                ),
+                params![prefix, sep, folder_id, kinds, keep_vectors],
+            )? as i64
+        } else {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.files(path, folder_id, kind, size, modified, page_count, ocr_pages,
+                        low_confidence_pages, failed_pages, indexed_at, content_hash, embedded, ocr_lang, modified_subsec)
+                     SELECT {path}, ?3, x.kind, x.size, x.modified, x.page_count, x.ocr_pages, x.low_confidence_pages,
+                            x.failed_pages, x.indexed_at, x.content_hash, CASE WHEN ?5 THEN x.embedded ELSE 0 END,
+                            x.ocr_lang, x.modified_subsec
+                       FROM pack.files x WHERE instr(?4, ','||x.kind||',')>0"
+                ),
+                params![prefix, sep, folder_id, kinds, keep_vectors],
+            )? as i64
+        };
         // Rows of files that went in above (same folder), nothing else.
         let owned = format!("EXISTS (SELECT 1 FROM main.files m WHERE m.path={path} AND m.folder_id=?3)");
-        tx.execute(
-            &format!(
-                "INSERT OR IGNORE INTO main.pages(path, idx, text, source, confidence, error, chars)
-                 SELECT {path}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text))
-                   FROM pack.pages x WHERE {owned}"
-            ),
-            params![prefix, sep, folder_id],
-        )?;
+        if has_words {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.pages(path, idx, text, source, confidence, error, chars, words)
+                     SELECT {path}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text)), x.words
+                       FROM pack.pages x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        } else {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.pages(path, idx, text, source, confidence, error, chars)
+                     SELECT {path}, x.idx, x.text, x.source, x.confidence, x.error, COALESCE(x.chars, length(x.text))
+                       FROM pack.pages x WHERE {owned}"
+                ),
+                params![prefix, sep, folder_id],
+            )?;
+        }
         if keep_vectors {
             tx.execute(
                 &format!(
@@ -1050,9 +1480,49 @@ impl Catalog {
                 source: parse_source(&source),
                 confidence: r.get(3)?,
                 error: r.get(4)?,
+                words: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Pages including stored OCR word boxes (used when cloning an identical
+    /// file by `content_hash`).
+    pub fn pages_with_words(&self, path: &str) -> Result<Vec<PageText>> {
+        let mut statement =
+            self.db.prepare("SELECT idx, text, source, confidence, error, words FROM pages WHERE path=?1 ORDER BY idx")?;
+        let rows = statement.query_map([path], |r| {
+            let source: String = r.get(2)?;
+            let blob: Option<Vec<u8>> = r.get(5)?;
+            Ok(PageText {
+                index: r.get::<_, i64>(0)? as usize,
+                text: r.get(1)?,
+                source: parse_source(&source),
+                confidence: r.get(3)?,
+                error: r.get(4)?,
+                words: blob.map(|b| decode_word_boxes(&b)).filter(|w| !w.is_empty()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stored OCR word boxes for one scanned page (`None` when never stored).
+    pub fn page_words(&self, path: &str, index: usize) -> Result<Option<Vec<WordBox>>> {
+        let blob: Option<Option<Vec<u8>>> = self
+            .db
+            .query_row("SELECT words FROM pages WHERE path=?1 AND idx=?2", params![path, index as i64], |r| r.get(0))
+            .optional()?;
+        Ok(blob.flatten().map(|b| decode_word_boxes(&b)))
+    }
+
+    /// Saves OCR word boxes for a scanned page (lazy backfill for pre-v15 rows).
+    pub fn set_page_words(&self, path: &str, index: usize, words: &[WordBox]) -> Result<()> {
+        let blob = (!words.is_empty()).then(|| encode_word_boxes(words));
+        self.db.execute(
+            "UPDATE pages SET words=?3 WHERE path=?1 AND idx=?2",
+            params![path, index as i64, blob],
+        )?;
+        Ok(())
     }
 
     /// Another fully read file with identical bytes, if any, with its
@@ -1202,6 +1672,17 @@ impl Catalog {
 
 /// Brings an existing catalog up to the current schema without touching its
 /// data. Each step runs in its own transaction together with the version bump.
+fn pack_has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA pack.table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(db: &mut Connection) -> Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     if version > MIGRATIONS.len() {
@@ -1327,7 +1808,7 @@ mod tests {
             content_hash: None,
             ocr_language: None,
         };
-        let page = PageText { index: 0, text: "metin".into(), source: TextSource::Native, confidence: None, error: None };
+        let page = PageText { index: 0, text: "metin".into(), source: TextSource::Native, confidence: None, error: None, words: None };
         let named = |catalog: &Catalog, words: &[&str]| {
             let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             let mut names: Vec<String> = catalog.files_named(&words).unwrap().into_iter().map(|(path, _, _)| path).collect();
@@ -1372,6 +1853,7 @@ mod tests {
             source: TextSource::Ocr,
             confidence: None,
             error: error.map(Into::into),
+            words: None,
         };
         let record = |name: &str, kind: FileKind| FileRecord {
             path: format!(r"C:\Arşiv\{name}"),
@@ -1419,7 +1901,13 @@ mod tests {
                  ALTER TABLE folders DROP COLUMN schedule_last;
                  ALTER TABLE files DROP COLUMN author;
                  ALTER TABLE files DROP COLUMN title;
-                 ALTER TABLE files DROP COLUMN meta_read;",
+                 ALTER TABLE files DROP COLUMN meta_read;
+                 ALTER TABLE pages DROP COLUMN words;
+                 DROP TABLE sync_state;
+                 ALTER TABLE folders DROP COLUMN sync_mode;
+                 ALTER TABLE folders DROP COLUMN sync_revision;
+                 ALTER TABLE folders DROP COLUMN sync_last_at;
+                 ALTER TABLE folders DROP COLUMN sync_check_acl;",
             )
             .unwrap();
         drop(catalog);
@@ -1445,7 +1933,7 @@ mod tests {
         let mut catalog = Catalog::open(&dir.path().join("c.db")).unwrap();
         let a = catalog.add_folder(r"C:\A").unwrap();
         let b = catalog.add_folder(r"C:\B").unwrap();
-        let page = PageText { index: 0, text: "kira notu".into(), source: TextSource::Native, confidence: None, error: None };
+        let page = PageText { index: 0, text: "kira notu".into(), source: TextSource::Native, confidence: None, error: None, words: None };
         let record = |folder: i64, path: &str| FileRecord {
             path: path.into(),
             folder_id: folder,

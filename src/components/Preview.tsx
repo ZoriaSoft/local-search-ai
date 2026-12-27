@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import type { Backend } from "../api/client";
 import { toApiError } from "../api/client";
-import type { ApiError, DocumentView, PageImage, Range, WordBox } from "../api/types";
-import { t } from "../i18n";
+import type { ApiError, DocumentView, LlmAnswer, PageImage, Range, WordBox } from "../api/types";
+import { language, t } from "../i18n";
 import { formatDate, formatSize } from "../lib/format";
 import { memberStarts } from "../lib/archiveMembers";
 import type { IndexRevision } from "../lib/indexRevision";
@@ -16,6 +16,7 @@ interface Props {
   path: string | null;
   query: string;
   indexRevision: IndexRevision;
+  llmReady?: boolean;
   onError: (message: string) => void;
 }
 
@@ -181,7 +182,7 @@ function PageImageView({ backend, doc, query, initialPage, indexRevision }: {
   );
 }
 
-export function Preview({ backend, path, query, indexRevision, onError }: Props) {
+export function Preview({ backend, path, query, indexRevision, llmReady = false, onError }: Props) {
   const [loaded, setLoaded] = useState<{ doc: DocumentView; query: string; revision: IndexRevision } | null>(null);
   const doc = loaded?.query === query && loaded.revision === indexRevision && indexRevision.isCurrent() ? loaded.doc : null;
   const [error, setError] = useState<ApiError | null>(null);
@@ -191,7 +192,19 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
   // A picture with no text opens on the picture; the user's own tab click
   // on this document wins (reset when another document is shown).
   const [textChosen, setTextChosen] = useState(false);
-  useEffect(() => setTextChosen(false), [path]);
+  // Active match index across all text pages + "matched pages only" filter.
+  const [textHit, setTextHit] = useState(0);
+  const [matchedOnly, setMatchedOnly] = useState(false);
+  // Optional offline local LLM summary / single-document QA state.
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiQuestion, setAiQuestion] = useState("");
+  const [aiAnswer, setAiAnswer] = useState<LlmAnswer | null>(null);
+  useEffect(() => {
+    setTextChosen(false);
+    setTextHit(0);
+    setAiAnswer(null);
+    setAiQuestion("");
+  }, [path, query]);
   const pane = useRef<HTMLElement>(null);
   const firstMatchNode = useRef<HTMLElement | null>(null);
 
@@ -201,9 +214,32 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
   // reader back to the first match.
   useEffect(() => {
     if (!doc || mode !== "text") return;
-    if (firstMatchNode.current) firstMatchNode.current.scrollIntoView({ block: "start" });
-    else pane.current?.scrollTo({ top: 0 });
-  }, [doc, mode]);
+    const activeMark = pane.current?.querySelector('mark[data-hit="current"]');
+    if (activeMark) {
+      activeMark.scrollIntoView({ block: "center", inline: "nearest" });
+    } else if (firstMatchNode.current) {
+      firstMatchNode.current.scrollIntoView({ block: "start" });
+    } else {
+      pane.current?.scrollTo({ top: 0 });
+    }
+  }, [doc, mode, textHit, matchedOnly]);
+
+  const totalTextHits = doc
+    ? doc.pages.reduce((sum, p) => (p.error === null ? sum + trimLead(p.text, p.highlights).ranges.length : sum), 0)
+    : 0;
+
+  useEffect(() => {
+    if (!doc || totalTextHits === 0) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "F3") return;
+      event.preventDefault();
+      setTextHit((current) =>
+        event.shiftKey ? (current - 1 + totalTextHits) % totalTextHits : (current + 1) % totalTextHits,
+      );
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [doc, totalTextHits]);
 
   useEffect(() => {
     if (!path || !indexRevision.isCurrent()) {
@@ -285,6 +321,22 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
           <button className="btn small" onClick={act(backend.revealPath)}>
             <FolderIcon size={14} /> {t.preview.reveal}
           </button>
+          {llmReady && (
+            <button
+              className="btn small"
+              disabled={aiBusy}
+              onClick={() => {
+                setAiBusy(true);
+                void backend
+                  .summarizeDocument(doc.path, language)
+                  .then((ans) => setAiAnswer(ans))
+                  .catch((e: unknown) => onError(toApiError(e).message || t.errors[toApiError(e).code]))
+                  .finally(() => setAiBusy(false));
+              }}
+            >
+              {aiBusy ? t.ai.summarizing : t.ai.summarize}
+            </button>
+          )}
         </div>
         <dl className="doc-meta">
           <div>
@@ -335,45 +387,137 @@ export function Preview({ backend, path, query, indexRevision, onError }: Props)
           <span>{t.preview.failedPages(failedPages)}</span>
         </div>
       )}
-      {showPage && <PageImageView backend={backend} doc={doc} query={query} initialPage={firstMatch ?? 0} indexRevision={indexRevision} />}
-      {!showPage && doc.pages.map((page) => (
-        <article
-          className="page"
-          key={page.index}
-          ref={page.index === firstMatch && page.index > 0 ? firstMatchNode : undefined}
+      {llmReady && (
+        <form
+          className="ai-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const q = aiQuestion.trim();
+            if (!q || aiBusy) return;
+            setAiBusy(true);
+            void backend
+              .askDocuments([doc.path], q, language)
+              .then((ans) => setAiAnswer(ans))
+              .catch((err: unknown) => onError(toApiError(err).message || t.errors[toApiError(err).code]))
+              .finally(() => setAiBusy(false));
+          }}
         >
-          <div className="page-head">
-            <strong>{t.search.pageOf(page.index)}</strong>
-            <span>{t.source[page.source]}</span>
-            {page.error === null && page.confidence !== null && <span>{t.preview.confidence(page.confidence)}</span>}
-            {page.error === null && <span>{t.preview.matches(page.highlights.length)}</span>}
-            {members.has(page.index) && (
-              <button className="btn small member-open" onClick={openMember(page.index)}>
-                <ExternalIcon size={14} /> {t.preview.openMember}
-              </button>
-            )}
+          <input
+            type="text"
+            className="ai-input"
+            value={aiQuestion}
+            onChange={(e) => setAiQuestion(e.target.value)}
+            placeholder={t.ai.askDocPlaceholder}
+            disabled={aiBusy}
+          />
+          <button type="submit" className="btn small primary" disabled={aiBusy || !aiQuestion.trim()}>
+            {aiBusy ? t.ai.asking : t.ai.askButton}
+          </button>
+        </form>
+      )}
+      {aiAnswer && (
+        <div className="ai-drawer" role="region" aria-live="polite">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span className="muted">{t.ai.meta(aiAnswer.model, aiAnswer.tookMs)}</span>
+            <button className="btn small" onClick={() => setAiAnswer(null)}>
+              {t.close}
+            </button>
           </div>
-          {page.error !== null && (
-            <div className="notice bad" title={page.error}>
-              <WarnIcon size={14} />
-              <span>{t.preview.pageFailed}</span>
+          <p className="ai-answer">{aiAnswer.text}</p>
+          {aiAnswer.citations.length > 0 && (
+            <div className="ai-citations">
+              {aiAnswer.citations.map((c, idx) => (
+                <span key={`${c.path}-${c.page}-${idx}`} className="tag info">
+                  {c.fileName} · {t.search.pageOf(c.page)}
+                </span>
+              ))}
             </div>
           )}
-          {page.lowConfidence && (
-            <div className="notice">
-              <WarnIcon size={14} />
-              <span>{t.preview.lowConfidence}</span>
-            </div>
+        </div>
+      )}
+      {showPage && <PageImageView backend={backend} doc={doc} query={query} initialPage={firstMatch ?? 0} indexRevision={indexRevision} />}
+      {!showPage && totalTextHits > 0 && (
+        <div className="text-match-bar" title={t.preview.matchNavShortcut}>
+          <span className="match-nav">
+            <button
+              className="btn small"
+              onClick={() => setTextHit((c) => (c - 1 + totalTextHits) % totalTextHits)}
+              disabled={totalTextHits <= 1}
+            >
+              {t.preview.prevMatch}
+            </button>
+            <span aria-live="polite">{t.preview.matchCounter(textHit % totalTextHits, totalTextHits)}</span>
+            <button
+              className="btn small"
+              onClick={() => setTextHit((c) => (c + 1) % totalTextHits)}
+              disabled={totalTextHits <= 1}
+            >
+              {t.preview.nextMatch}
+            </button>
+          </span>
+          {doc.pages.length > 1 && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={matchedOnly}
+                onChange={(e) => setMatchedOnly(e.target.checked)}
+              />
+              <span>{t.preview.matchedPagesOnly}</span>
+            </label>
           )}
-          {page.error !== null ? null : page.text.trim() ? (
-            <pre className="page-text">
-              <Highlighted {...trimLead(page.text, page.highlights)} />
-            </pre>
-          ) : (
-            <p className="page-text">{t.preview.noText}</p>
-          )}
-        </article>
-      ))}
+        </div>
+      )}
+      {!showPage && (() => {
+        let runningOffset = 0;
+        const clampedHit = totalTextHits > 0 ? textHit % totalTextHits : -1;
+        return doc.pages
+          .filter((page) => !matchedOnly || totalTextHits === 0 || page.highlights.length > 0)
+          .map((page) => {
+            const trimmed = page.error === null ? trimLead(page.text, page.highlights) : { text: "", ranges: [] };
+            const pageStart = runningOffset;
+            runningOffset += trimmed.ranges.length;
+            const localActive =
+              clampedHit >= pageStart && clampedHit < pageStart + trimmed.ranges.length ? clampedHit - pageStart : null;
+            return (
+              <article
+                className="page"
+                key={page.index}
+                ref={page.index === firstMatch && page.index > 0 ? firstMatchNode : undefined}
+              >
+                <div className="page-head">
+                  <strong>{t.search.pageOf(page.index)}</strong>
+                  <span>{t.source[page.source]}</span>
+                  {page.error === null && page.confidence !== null && <span>{t.preview.confidence(page.confidence)}</span>}
+                  {page.error === null && <span>{t.preview.matches(page.highlights.length)}</span>}
+                  {members.has(page.index) && (
+                    <button className="btn small member-open" onClick={openMember(page.index)}>
+                      <ExternalIcon size={14} /> {t.preview.openMember}
+                    </button>
+                  )}
+                </div>
+                {page.error !== null && (
+                  <div className="notice bad" title={page.error}>
+                    <WarnIcon size={14} />
+                    <span>{t.preview.pageFailed}</span>
+                  </div>
+                )}
+                {page.lowConfidence && (
+                  <div className="notice">
+                    <WarnIcon size={14} />
+                    <span>{t.preview.lowConfidence}</span>
+                  </div>
+                )}
+                {page.error !== null ? null : page.text.trim() ? (
+                  <pre className="page-text">
+                    <Highlighted {...trimmed} activeIndex={localActive} />
+                  </pre>
+                ) : (
+                  <p className="page-text">{t.preview.noText}</p>
+                )}
+              </article>
+            );
+          });
+      })()}
     </section>
   );
 }

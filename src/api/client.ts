@@ -11,6 +11,7 @@ import type {
   ApiError,
   AppInfo,
   DocumentView,
+  DuplicateGroup,
   ExportFormat,
   ExportLabels,
   ExportResult,
@@ -19,12 +20,20 @@ import type {
   FileKind,
   FolderInfo,
   FolderSchedule,
+  FolderSyncMode,
   IndexProgress,
   LegalTexts,
+  LlmAnswer,
+  LlmConfig,
+  LlmStatus,
   OcrLanguageInfo,
   PackInfo,
   PageImage,
   PageMatches,
+  QueryTranslation,
+  RerankStatus,
+  SharedManifest,
+  SyncReport,
   UpdateInfo,
   SearchRequest,
   SearchResponse,
@@ -40,6 +49,40 @@ export interface Backend {
   exportFolderPack(id: number, folderPath: string): Promise<PackInfo | null>;
   /** The pack saved inside a folder under its standard name, if any. */
   findFolderPack(folderPath: string): Promise<PackInfo | null>;
+  /** Intranet shared delta-index manifest inside `<folder>/.zoria-index/`, if any. */
+  findSharedManifest(folderPath: string): Promise<SharedManifest | null>;
+  /** Adds a shared folder in read-only Subscriber mode (never scans or OCRs). */
+  addFolderSubscriber(path: string, kinds: FileKind[], checkAcl: boolean): Promise<FolderInfo>;
+  /** Switches a folder's sharing role (`local` | `publisher` | `subscriber`). */
+  setFolderSync(id: number, mode: FolderSyncMode, checkAcl: boolean): Promise<FolderInfo>;
+  /** Publishes base/delta pack for a Publisher folder right now. */
+  publishFolderSync(id: number): Promise<SyncReport>;
+  /** Pulls new deltas for a Subscriber folder right now. */
+  syncFolder(id: number): Promise<SyncReport>;
+  /** Intranet offline update folder path (`\\server\share`), or null. */
+  intranetUpdateDir(): Promise<string | null>;
+  setIntranetUpdateDir(dir: string | null): Promise<string | null>;
+  /** Identical files (same SHA-256) across indexed folders. */
+  listDuplicates(): Promise<DuplicateGroup[]>;
+  /** Custom institution synonym lines (`a = b, c`). */
+  customSynonyms(): Promise<string>;
+  setCustomSynonyms(text: string): Promise<string>;
+  /** Whether embedded images inside DOCX/PPTX files are OCR'd. */
+  officeImageOcr(): Promise<boolean>;
+  setOfficeImageOcr(enabled: boolean): Promise<boolean>;
+  /** Optional offline ONNX cross-encoder reranker (M4A). */
+  rerankStatus(): Promise<RerankStatus>;
+  setReranker(modelDir: string | null, enabled: boolean): Promise<RerankStatus>;
+  /** Optional offline 1.5B–2B local LLM sidecar (M4B). */
+  llmStatus(): Promise<LlmStatus>;
+  setLlmConfig(config: LlmConfig): Promise<LlmStatus>;
+  summarizeDocument(path: string, lang: string): Promise<LlmAnswer>;
+  askDocuments(paths: string[], question: string, lang: string): Promise<LlmAnswer>;
+  translateNaturalQuery(prompt: string): Promise<QueryTranslation>;
+  /** Picks a single file with optional extension filter (llama-server.exe, .gguf). */
+  pickFile(label: string, extensions?: string[]): Promise<string | null>;
+  /** Picks a single folder (used in Settings for intranet update/model folders). */
+  pickSingleFolder(): Promise<string | null>;
   /** Open dialog for a `.zarsiv` file, then what it holds; null when cancelled. */
   pickPack(): Promise<PackInfo | null>;
   setFolderKinds(id: number, kinds: FileKind[]): Promise<FolderInfo>;
@@ -137,6 +180,39 @@ function tauriBackend(): Backend {
       return call<PackInfo>("export_folder_pack", { id, path: target });
     },
     findFolderPack: (folderPath) => call("find_folder_pack", { path: folderPath }),
+    findSharedManifest: (folderPath) => call("find_shared_manifest", { path: folderPath }),
+    addFolderSubscriber: (path, kinds, checkAcl) => call("add_folder_subscriber", { path, kinds, checkAcl }),
+    setFolderSync: (id, mode, checkAcl) => call("set_folder_sync", { id, mode, checkAcl }),
+    publishFolderSync: (id) => call("publish_folder_sync", { id }),
+    syncFolder: (id) => call("sync_folder", { id }),
+    intranetUpdateDir: () => call("intranet_update_dir"),
+    setIntranetUpdateDir: (dir) => call("set_intranet_update_dir", { dir }),
+    listDuplicates: () => call("list_duplicates"),
+    customSynonyms: () => call("custom_synonyms"),
+    setCustomSynonyms: (text) => call("set_custom_synonyms", { text }),
+    officeImageOcr: () => call("office_image_ocr"),
+    setOfficeImageOcr: (enabled) => call("set_office_image_ocr", { enabled }),
+    rerankStatus: () => call("rerank_status"),
+    setReranker: (modelDir, enabled) => call("set_reranker", { modelDir, enabled }),
+    llmStatus: () => call("llm_status"),
+    setLlmConfig: (config) => call("set_llm_config", { config }),
+    summarizeDocument: (path, lang) => call("summarize_document", { path, lang }),
+    askDocuments: (paths, question, lang) => call("ask_documents", { paths, question, lang }),
+    translateNaturalQuery: (prompt) => call("translate_natural_query", { prompt }),
+    pickFile: async (label, extensions) => {
+      const picked = await open({
+        directory: false,
+        multiple: false,
+        filters: extensions && extensions.length > 0 ? [{ name: label, extensions }] : undefined,
+      });
+      if (picked === null || Array.isArray(picked)) return null;
+      return picked;
+    },
+    pickSingleFolder: async () => {
+      const picked = await open({ directory: true, multiple: false });
+      if (picked === null || Array.isArray(picked)) return null;
+      return picked;
+    },
     pickPack: async () => {
       const picked = await open({ multiple: false, filters: [{ name: "Zoria Arşiv", extensions: ["zarsiv"] }] });
       if (picked === null || Array.isArray(picked)) return null;

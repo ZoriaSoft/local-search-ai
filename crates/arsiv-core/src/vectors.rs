@@ -11,8 +11,18 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use rayon::prelude::*;
+
 use crate::index::{PageHit, SearchFilter};
 use crate::model::FileKind;
+
+/// In-memory Matryoshka dimension cap. Stored vectors in SQLite remain full
+/// `NATIVE_DIM` (768d f32), while the hot in-RAM index keeps 512d scalar-
+/// quantized `i8` (~6× less RAM: 512 B/chunk vs 3,072 B/chunk, cosine error
+/// < 0.001).
+pub const STORAGE_DIM: usize = 512;
+/// Parallelize the cosine scan above this many files.
+const PARALLEL_FILES_THRESHOLD: usize = 256;
 
 /// RRF smoothing constant (the usual literature default).
 /// 20, not the literature's 60: the lab (2026-10-15) favours a sharper
@@ -92,13 +102,98 @@ impl Default for HybridOptions {
     }
 }
 
-/// One indexed file's vector data: per-chunk `(page, vector)` plus the
-/// filter metadata a search needs without touching the catalog.
+/// One indexed file's vector data: per-chunk `(page, scale)` plus one flat
+/// contiguous `i8` buffer of L2-normalized Matryoshka prefixes (`dim` bytes
+/// per chunk, capped at `STORAGE_DIM`).
 struct FileVecs {
     kind: FileKind,
     modified: i64,
-    page_of_chunk: Vec<usize>,
-    vectors: Vec<Vec<f32>>,
+    dim: usize,
+    page_of_chunk: Vec<u32>,
+    /// Per-chunk `max_abs / 127.0` scale of the normalized `dim`-length prefix.
+    scales: Vec<f32>,
+    /// Flat `chunks × dim` buffer: chunk `i` lives at `data[i*dim..(i+1)*dim]`.
+    data: Vec<i8>,
+}
+
+impl FileVecs {
+    fn from_chunks(kind: FileKind, modified: i64, chunks: &[(usize, Vec<f32>)]) -> Option<Self> {
+        let dim = chunks.first()?.1.len().min(STORAGE_DIM);
+        if dim == 0 {
+            return None;
+        }
+        let mut page_of_chunk = Vec::with_capacity(chunks.len());
+        let mut scales = Vec::with_capacity(chunks.len());
+        let mut data = Vec::with_capacity(chunks.len() * dim);
+        let mut normalized = vec![0.0f32; dim];
+        for (page, vector) in chunks {
+            let take = dim.min(vector.len());
+            normalized.fill(0.0);
+            normalized[..take].copy_from_slice(&vector[..take]);
+            let norm: f32 = normalized.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if norm == 0.0 {
+                continue;
+            }
+            let inv = 1.0 / norm;
+            let mut max_abs = 0.0f32;
+            for v in &mut normalized {
+                *v *= inv;
+                max_abs = max_abs.max(v.abs());
+            }
+            let scale = (max_abs / 127.0).max(f32::MIN_POSITIVE);
+            let inv_scale = 1.0 / scale;
+            page_of_chunk.push(*page as u32);
+            scales.push(scale);
+            for &v in &normalized {
+                data.push((v * inv_scale).round().clamp(-127.0, 127.0) as i8);
+            }
+        }
+        if page_of_chunk.is_empty() {
+            return None;
+        }
+        Some(Self { kind, modified, dim, page_of_chunk, scales, data })
+    }
+
+    fn chunk_count(&self) -> usize {
+        self.page_of_chunk.len()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.scales.capacity() * std::mem::size_of::<f32>()
+            + self.page_of_chunk.capacity() * std::mem::size_of::<u32>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Cosine similarity between a unit-length `query` (length `<= self.dim`)
+    /// and chunk `idx`. When `query.len() == self.dim` (the 512d production
+    /// hot path), the stored vector is already unit-normalized so no `sqrt`
+    /// is computed at query time.
+    #[inline]
+    fn score_chunk(&self, idx: usize, query: &[f32]) -> Option<f32> {
+        let qdim = query.len().min(self.dim);
+        if qdim == 0 {
+            return None;
+        }
+        let start = idx * self.dim;
+        let chunk = &self.data[start..start + qdim];
+        if qdim == self.dim {
+            let dot: f32 = query.iter().zip(chunk).map(|(&q, &d)| q * f32::from(d)).sum();
+            Some((dot * self.scales[idx]).clamp(-1.0, 1.0))
+        } else {
+            let mut dot = 0.0f32;
+            let mut norm_sq = 0.0f32;
+            for (&q, &d) in query.iter().zip(chunk) {
+                let dv = f32::from(d);
+                dot += q * dv;
+                norm_sq += dv * dv;
+            }
+            if norm_sq == 0.0 {
+                return None;
+            }
+            Some((dot / norm_sq.sqrt()).clamp(-1.0, 1.0))
+        }
+    }
 }
 
 /// Per-file chunk embeddings kept in memory (catalog `chunks` is the
@@ -116,18 +211,13 @@ impl VectorIndex {
     /// Replaces the file's vectors (empty `pages`/`vectors` removes it).
     pub fn set(&self, path: &str, kind: FileKind, modified: i64, chunks: &[(usize, Vec<f32>)]) {
         let mut files = self.files.write().unwrap_or_else(|e| e.into_inner());
-        if chunks.is_empty() {
-            files.remove(path);
-        } else {
-            files.insert(
-                path.to_string(),
-                FileVecs {
-                    kind,
-                    modified,
-                    page_of_chunk: chunks.iter().map(|(page, _)| *page).collect(),
-                    vectors: chunks.iter().map(|(_, vector)| vector.clone()).collect(),
-                },
-            );
+        match FileVecs::from_chunks(kind, modified, chunks) {
+            Some(vecs) => {
+                files.insert(path.to_string(), vecs);
+            }
+            None => {
+                files.remove(path);
+            }
         }
     }
 
@@ -144,63 +234,70 @@ impl VectorIndex {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|f| f.vectors.len())
+            .map(FileVecs::chunk_count)
+            .sum()
+    }
+
+    /// Approximate resident memory used by the in-RAM quantized vectors.
+    pub fn approx_memory_bytes(&self) -> usize {
+        self.files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(path, f)| path.capacity() + f.approx_bytes())
             .sum()
     }
 
     /// Best page per file by cosine against the query vector, honouring the
     /// same kind/date filter as the BM25 side. `dim` truncates Matryoshka-
-    /// style: both sides are sliced, then L2-renormalized, before the dot
-    /// product — truncating a unit vector does not leave a unit vector.
+    /// style up to `STORAGE_DIM` (512d); both sides are unit-normalized.
     pub fn search(&self, query: &[f32], filter: &SearchFilter, options: &HybridOptions) -> Vec<PageHit> {
-        let dim = options.dim.min(super::embed::NATIVE_DIM);
+        let dim = options.dim.min(STORAGE_DIM).min(super::embed::NATIVE_DIM);
         let mut truncated_query = query[..dim.min(query.len())].to_vec();
         super::embed::normalize(&mut truncated_query);
         let query = &truncated_query[..];
         let files = self.files.read().unwrap_or_else(|e| e.into_inner());
-        let mut hits: Vec<PageHit> = Vec::new();
-        for (path, file) in files.iter() {
+        let eval_file = |(path, file): (&String, &FileVecs)| -> Option<PageHit> {
             if !filter.kinds.is_empty() && !filter.kinds.contains(&file.kind) {
-                continue;
+                return None;
             }
             if let Some(after) = filter.modified_after {
                 if file.modified < after {
-                    continue;
+                    return None;
                 }
             }
             if let Some(before) = filter.modified_before {
                 if file.modified > before {
-                    continue;
+                    return None;
                 }
             }
             let mut best: Option<(usize, f32)> = None;
-            for (idx, vector) in file.vectors.iter().enumerate() {
-                let truncated = &vector[..dim.min(vector.len())];
-                let norm: f32 = truncated.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if norm == 0.0 {
-                    continue;
-                }
-                let score: f32 = query.iter().zip(truncated).map(|(q, d)| q * d).sum::<f32>() / norm;
-                if best.map_or(true, |(page, s)| score > s || (score == s && file.page_of_chunk[idx] < page)) {
-                    best = Some((file.page_of_chunk[idx], score));
+            for idx in 0..file.chunk_count() {
+                let Some(score) = file.score_chunk(idx, query) else { continue };
+                let page = file.page_of_chunk[idx] as usize;
+                if best.map_or(true, |(best_page, s)| score > s || (score == s && page < best_page)) {
+                    best = Some((page, score));
                 }
             }
-            if let Some((page, score)) = best {
-                if score >= options.min_cosine {
-                    hits.push(PageHit { path: path.clone(), page, score });
-                }
-            }
-        }
+            let (page, score) = best?;
+            (score >= options.min_cosine).then(|| PageHit { path: path.clone(), page, score })
+        };
+        let mut hits: Vec<PageHit> = if files.len() >= PARALLEL_FILES_THRESHOLD {
+            files.par_iter().filter_map(eval_file).collect()
+        } else {
+            files.iter().filter_map(eval_file).collect()
+        };
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
         hits.truncate(options.candidates);
         hits
     }
+
     /// Per-file chunk scores for diagnostics: every candidate file maps to its
     /// highest `top_k` (page, cosine) pairs — the engine reports best-chunk
     /// only, but whether the second chunk also agrees is a useful signal for
     /// "is this a real semantic match or a lone noisy window".
     pub fn search_chunks(&self, query: &[f32], filter: &SearchFilter, options: &HybridOptions, top_k: usize) -> HashMap<String, Vec<(usize, f32)>> {
-        let dim = options.dim.min(super::embed::NATIVE_DIM);
+        let dim = options.dim.min(STORAGE_DIM).min(super::embed::NATIVE_DIM);
         let mut truncated_query = query[..dim.min(query.len())].to_vec();
         super::embed::normalize(&mut truncated_query);
         let query = &truncated_query[..];
@@ -220,15 +317,11 @@ impl VectorIndex {
                     continue;
                 }
             }
-            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(file.vectors.len());
-            for (idx, vector) in file.vectors.iter().enumerate() {
-                let truncated = &vector[..dim.min(vector.len())];
-                let norm: f32 = truncated.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if norm == 0.0 {
-                    continue;
+            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(file.chunk_count());
+            for idx in 0..file.chunk_count() {
+                if let Some(score) = file.score_chunk(idx, query) {
+                    scored.push((file.page_of_chunk[idx] as usize, score));
                 }
-                let score: f32 = query.iter().zip(truncated).map(|(q, d)| q * d).sum::<f32>() / norm;
-                scored.push((file.page_of_chunk[idx], score));
             }
             scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             scored.truncate(top_k);
@@ -550,5 +643,34 @@ mod tests {
         let reversed: Vec<_> = chunks.into_iter().rev().collect();
         index.set("/a.pdf", FileKind::Pdf, 1, &reversed);
         assert_eq!(index.search(&[1.0, 0.0], &filter(), &options())[0].page, 2);
+    }
+
+    #[test]
+    fn quantized_vectors_preserve_cosine_and_cut_ram_by_over_75_percent() {
+        let index = VectorIndex::empty();
+        let make = |seed: usize| -> Vec<f32> {
+            (0..768).map(|i| (((seed * 31 + i * 17) % 1000) as f32 - 500.0) / 500.0).collect()
+        };
+        let query = make(42);
+        let mut q512 = query[..512].to_vec();
+        crate::embed::normalize(&mut q512);
+        for file in 0..300 {
+            let v = make(file);
+            index.set(&format!("/doc_{file}.pdf"), FileKind::Pdf, 100, &[(0, v)]);
+        }
+        let mut opts = options();
+        opts.min_cosine = -1.0;
+        let hits = index.search(&query, &filter(), &opts);
+        assert_eq!(hits[0].path, "/doc_42.pdf");
+        assert!((hits[0].score - 1.0).abs() < 0.002, "self cosine {}", hits[0].score);
+        // Check accuracy against exact f32 cosine on another doc.
+        let mut v7 = make(7)[..512].to_vec();
+        crate::embed::normalize(&mut v7);
+        let exact: f32 = q512.iter().zip(&v7).map(|(a, b)| a * b).sum();
+        let approx = hits.iter().find(|h| h.path == "/doc_7.pdf").unwrap().score;
+        assert!((exact - approx).abs() < 0.005, "exact={exact} approx={approx}");
+        // RAM check: 300 × 768 × 4 = 921,600 bytes raw f32; quantized must be < 25%.
+        let raw_f32_bytes = 300 * 768 * 4;
+        assert!(index.approx_memory_bytes() * 4 < raw_f32_bytes, "bytes={}", index.approx_memory_bytes());
     }
 }

@@ -56,6 +56,45 @@ export interface ApiError {
   message: string;
 }
 
+/** How a folder participates in intranet delta-index sharing. */
+export type FolderSyncMode = "local" | "publisher" | "subscriber";
+
+export interface DeltaEntry {
+  revision: number;
+  file: string;
+  createdAt: number;
+  upserted: number;
+  deleted: number;
+  sizeBytes: number;
+}
+
+/** `<folder>/.zoria-index/manifest.json` written by a Publisher PC. */
+export interface SharedManifest {
+  format: number;
+  packFormat: number;
+  revision: number;
+  baseRevision: number;
+  baseFile: string;
+  deltas: DeltaEntry[];
+  updatedAt: number;
+  publisher: string | null;
+  sourceFolder: string;
+  fileCount: number;
+  ocrLanguage: string;
+  vectorId: string;
+  extractVersion: number;
+  appVersion: string;
+}
+
+export interface SyncReport {
+  mode: FolderSyncMode;
+  revision: number;
+  upserted: number;
+  deleted: number;
+  compacted: boolean;
+  upToDate: boolean;
+}
+
 export interface FolderInfo {
   id: number;
   path: string;
@@ -69,6 +108,10 @@ export interface FolderInfo {
   kinds: FileKind[]; // kinds indexed in this folder; never empty
   pendingEmbedCount?: number; // text read, semantic index pending (0 without a model)
   schedule?: FolderSchedule | null; // timed updates; null/absent = watched live
+  syncMode?: FolderSyncMode;
+  syncRevision?: number;
+  syncLastAt?: number | null;
+  syncCheckAcl?: boolean;
 }
 
 /** Timed folder updates, in the computer's local time. */
@@ -110,6 +153,8 @@ export interface SearchRequest {
   modifiedBefore: number | null;
   minSize?: number | null; // bytes, inclusive
   maxSize?: number | null;
+  /** Optional registered folder ID to scope search to a single folder. */
+  folderId?: number | null;
   /** Result order; relevance when absent. */
   sort?: SearchSort;
   limit: number;
@@ -155,8 +200,61 @@ export interface SearchHit {
   failedPages: number; // pages that could not be read (not searchable)
   semanticOnly: boolean; // in the results only via vector similarity ("anlamca benzer")
   nameOnly?: boolean; // found only by its file name (no page text matched)
+  hitCount?: number; // total matched occurrences across pages
+  matchedPages?: number; // number of pages with >=1 match
   score: number;
   snippets: Snippet[];
+}
+
+export interface DuplicateGroup {
+  contentHash: string;
+  size: number;
+  wastedBytes: number;
+  paths: string[];
+}
+
+export interface RerankStatus {
+  configured: boolean;
+  enabled: boolean;
+  ready: boolean;
+  modelDir: string | null;
+  detail: string;
+}
+
+export interface LlmConfig {
+  serverPath: string | null;
+  modelPath: string | null;
+}
+
+export interface LlmStatus {
+  configured: boolean;
+  ready: boolean;
+  running: boolean;
+  serverPath: string | null;
+  modelPath: string | null;
+  modelName: string | null;
+  detail: string;
+}
+
+export interface LlmCitation {
+  path: string;
+  fileName: string;
+  page: number;
+}
+
+export interface LlmAnswer {
+  text: string;
+  citations: LlmCitation[];
+  model: string;
+  tookMs: number;
+  notFound: boolean;
+}
+
+export interface QueryTranslation {
+  query: string;
+  raw: string;
+  model: string;
+  tookMs: number;
 }
 
 export interface SearchResponse {

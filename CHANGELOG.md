@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.9.0 — 2026-12-27
+
+- Intranet shared delta-index sync: a folder can act as Standalone, Primary
+  Indexer (Publisher — publishes lock-free base/delta `.zarsiv` packs under
+  `.zoria-index/` with automatic compaction) or Read-Only Follower (Subscriber
+  — pulls deltas automatically without walking or OCRing the network share),
+  with optional per-hit Windows read-access filtering.
+- Intranet offline updates (`latest.json` + SHA-256 verification from a local
+  or shared folder) and Portable ZIP packaging (`portable.flag` keeps catalog
+  and index data next to the executable).
+- Performance and scale: `.zarsiv` format v2 carries document metadata
+  (author/title) and compact OCR word boxes for instant page highlights;
+  in-memory semantic vectors use contiguous 512d scalar-quantized int8 (~6x
+  less RAM) with parallel scans; Tantivy schema v5 promotes `page` to a fast
+  field.
+- Advanced search: parenthesized Boolean AST (`(A OR B) AND C NOT D`), safe
+  `/regex/` search with highlighting, per-hit match and page counts, Text
+  preview Previous/Next Match navigation (`F3`/`Shift+F3`) and "Matched pages
+  only", single-folder filter, "Search within results", Duplicate Files report,
+  editable custom synonym dictionary (plus shared `.zoria-index/sozluk.txt`),
+  and embedded image OCR for `.docx` and `.pptx`.
+- Optional offline local AI layer (zero RAM and hidden controls when
+  unconfigured): ONNX cross-encoder reranker (`ort` + `tokenizers`) and
+  loopback-only (`127.0.0.1`) 1.5B–2B GGUF `llama-server` assistant for
+  document summaries, citation-grounded multi-document QA, and natural-language
+  to operator query translation.
+- Refreshed Warm Paper & Ink light and dark UI theme (zero blur, lightweight
+  for standard office PCs).
+
 ## 0.6.0 — 2026-12-16
 
 - Sort results by date, name, size or folder as well as by relevance; the

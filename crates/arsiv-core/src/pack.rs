@@ -30,18 +30,22 @@ pub const PACK_EXTENSION: &str = "zarsiv";
 pub const PACK_FILE_NAME: &str = "Zoria Arşiv dizini.zarsiv";
 /// Bump on any change to the pack schema below; older builds refuse newer
 /// packs (`pack_unsupported`) instead of misreading them.
-pub const PACK_FORMAT: i64 = 1;
+/// 1: files, pages, chunks, failures, meta.
+/// 2: `files.author/title/meta_read` (no SMB re-read on rebuild) and
+///    `pages.words` (instant OCR match boxes on scanned previews).
+pub const PACK_FORMAT: i64 = 2;
 
-const PACK_SCHEMA: &str = "
+pub(crate) const PACK_SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files(
   rel TEXT PRIMARY KEY, kind TEXT NOT NULL, size INTEGER NOT NULL, modified INTEGER NOT NULL,
   modified_subsec INTEGER, page_count INTEGER NOT NULL, ocr_pages INTEGER NOT NULL,
   low_confidence_pages INTEGER NOT NULL, failed_pages INTEGER NOT NULL, indexed_at INTEGER NOT NULL,
-  content_hash TEXT, embedded INTEGER NOT NULL, ocr_lang TEXT);
+  content_hash TEXT, embedded INTEGER NOT NULL, ocr_lang TEXT,
+  author TEXT, title TEXT, meta_read INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE pages(
   rel TEXT NOT NULL, idx INTEGER NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL,
-  confidence REAL, error TEXT, chars INTEGER, PRIMARY KEY(rel, idx));
+  confidence REAL, error TEXT, chars INTEGER, words BLOB, PRIMARY KEY(rel, idx));
 CREATE TABLE chunks(
   rel TEXT NOT NULL, idx INTEGER NOT NULL, page INTEGER NOT NULL, vector BLOB NOT NULL,
   PRIMARY KEY(rel, idx));
@@ -91,7 +95,7 @@ pub(crate) fn now() -> i64 {
 }
 
 /// This computer's name (Windows `COMPUTERNAME`, elsewhere `HOSTNAME`).
-fn computer_name() -> Option<String> {
+pub(crate) fn computer_name() -> Option<String> {
     ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|key| std::env::var(key).ok())
@@ -116,16 +120,16 @@ pub(crate) fn kind_list(kinds: &[FileKind]) -> String {
 }
 
 /// A unique scratch file name next to `dir`.
-fn scratch_file(dir: &Path, stem: &str) -> PathBuf {
+pub(crate) fn scratch_file(dir: &Path, stem: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     dir.join(format!("{stem}-{}-{nanos}.{PACK_EXTENSION}", std::process::id()))
 }
 
 /// Removes a file on drop unless `keep` was called (scratch packs).
-struct TempFile(Option<PathBuf>);
+pub(crate) struct TempFile(pub(crate) Option<PathBuf>);
 
 impl TempFile {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().expect("temp file path")
     }
 }
@@ -170,7 +174,8 @@ pub(crate) fn write_pack(
             &format!(
                 "INSERT OR IGNORE INTO main.files
                  SELECT {rel}, f.kind, f.size, f.modified, f.modified_subsec, f.page_count, f.ocr_pages,
-                        f.low_confidence_pages, f.failed_pages, f.indexed_at, f.content_hash, f.embedded, f.ocr_lang
+                        f.low_confidence_pages, f.failed_pages, f.indexed_at, f.content_hash, f.embedded, f.ocr_lang,
+                        f.author, f.title, f.meta_read
                    FROM src.files f WHERE {under}"
             ),
             args,
@@ -178,7 +183,7 @@ pub(crate) fn write_pack(
         tx.execute(
             &format!(
                 "INSERT OR IGNORE INTO main.pages
-                 SELECT {rel}, p.idx, p.text, p.source, p.confidence, p.error, p.chars
+                 SELECT {rel}, p.idx, p.text, p.source, p.confidence, p.error, p.chars, p.words
                    FROM src.pages p JOIN src.files f ON f.path=p.path WHERE {under}"
             ),
             args,
@@ -277,6 +282,9 @@ pub fn read_pack_info(path: &Path) -> Result<PackInfo> {
     let format: i64 = get("format")?
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| invalid("no format".into()))?;
+    if format < 1 {
+        return Err(invalid(format!("invalid format {format}")));
+    }
     if format > PACK_FORMAT {
         return Err(EngineError::new("pack_unsupported", format!("pack format {format}, this build reads {PACK_FORMAT}")));
     }

@@ -93,7 +93,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "arsiv-core"
-version = "0.6.0"
+version = "0.9.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -116,6 +116,7 @@ dependencies = [
  "pdfium-render",
  "quick-xml 0.42.0",
  "rayon",
+ "regex",
  "rusqlite",
  "rust-stemmers",
  "serde",
@@ -133,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "arsiv-eval"
-version = "0.6.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "arsiv-core",
@@ -7023,7 +7024,7 @@ dependencies = [
 
 [[package]]
 name = "zoria-arsiv"
-version = "0.6.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "arsiv-core",

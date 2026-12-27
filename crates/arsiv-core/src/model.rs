@@ -118,6 +118,68 @@ pub struct WordBox {
     pub h: f32,
 }
 
+const WORD_BOX_FORMAT: u8 = 1;
+
+/// Compact binary encoding of OCR word boxes for SQLite/pack storage:
+/// version byte, u32 count, then per word (u16 utf8 len, bytes, 4 × u16
+/// normalized 0..65535 coordinates). ~16 bytes/word, sub-pixel on 4K.
+pub fn encode_word_boxes(words: &[WordBox]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + words.len() * 18);
+    out.push(WORD_BOX_FORMAT);
+    let count = u32::try_from(words.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_le_bytes());
+    let quant = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 };
+    for word in words.iter().take(count as usize) {
+        let mut bytes = word.text.as_bytes();
+        if bytes.len() > u16::MAX as usize {
+            let mut end = u16::MAX as usize;
+            while end > 0 && !word.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            bytes = &bytes[..end];
+        }
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(&quant(word.x).to_le_bytes());
+        out.extend_from_slice(&quant(word.y).to_le_bytes());
+        out.extend_from_slice(&quant(word.w).to_le_bytes());
+        out.extend_from_slice(&quant(word.h).to_le_bytes());
+    }
+    out
+}
+
+/// Decodes a blob written by [`encode_word_boxes`]; malformed blobs yield empty.
+pub fn decode_word_boxes(blob: &[u8]) -> Vec<WordBox> {
+    if blob.len() < 5 || blob[0] != WORD_BOX_FORMAT {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+    let mut pos = 5usize;
+    let mut out = Vec::with_capacity(count.min(blob.len() / 10));
+    let dequant = |b: &[u8]| -> f32 { f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0 };
+    for _ in 0..count {
+        if pos + 2 > blob.len() {
+            return Vec::new();
+        }
+        let len = u16::from_le_bytes([blob[pos], blob[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len + 8 > blob.len() {
+            return Vec::new();
+        }
+        let Ok(text) = std::str::from_utf8(&blob[pos..pos + len]) else {
+            return Vec::new();
+        };
+        pos += len;
+        let x = dequant(&blob[pos..pos + 2]);
+        let y = dequant(&blob[pos + 2..pos + 4]);
+        let w = dequant(&blob[pos + 4..pos + 6]);
+        let h = dequant(&blob[pos + 6..pos + 8]);
+        pos += 8;
+        out.push(WordBox { text: text.to_string(), x, y, w, h });
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextSource {
@@ -138,16 +200,25 @@ pub struct PageText {
     /// page then carries empty text and the rest of the document still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Word bounding boxes captured during OCR so scanned-page highlights
+    /// appear immediately without re-running Tesseract.
+    #[serde(skip)]
+    pub words: Option<Vec<WordBox>>,
 }
 
 impl PageText {
     pub fn new(index: usize, text: String, source: TextSource, confidence: Option<f32>) -> Self {
-        Self { index, text, source, confidence, error: None }
+        Self { index, text, source, confidence, error: None, words: None }
+    }
+
+    pub fn with_words(mut self, words: Vec<WordBox>) -> Self {
+        self.words = Some(words);
+        self
     }
 
     /// A page that could not be read; kept so page numbering stays intact.
     pub fn failed(index: usize, error: String) -> Self {
-        Self { index, text: String::new(), source: TextSource::Ocr, confidence: None, error: Some(error) }
+        Self { index, text: String::new(), source: TextSource::Ocr, confidence: None, error: Some(error), words: None }
     }
 
     pub fn is_failed(&self) -> bool {
@@ -282,5 +353,26 @@ mod tests {
         assert_eq!(FileKind::Log.as_str(), "log");
         assert!(!FileKind::DEFAULT.contains(&FileKind::Log), "logs are opt-in");
         assert!(FileKind::DEFAULT.iter().all(|k| FileKind::ALL.contains(k)));
+    }
+
+    #[test]
+    fn word_boxes_round_trip_compactly() {
+        let words = vec![
+            WordBox { text: "Sözleşme".into(), x: 0.125, y: 0.25, w: 0.3, h: 0.02 },
+            WordBox { text: "2026".into(), x: 0.5, y: 0.25, w: 0.1, h: 0.02 },
+        ];
+        let blob = encode_word_boxes(&words);
+        assert!(blob.len() < 48, "compact blob: {}", blob.len());
+        let decoded = decode_word_boxes(&blob);
+        assert_eq!(decoded.len(), words.len());
+        for (a, b) in words.iter().zip(&decoded) {
+            assert_eq!(a.text, b.text);
+            assert!((a.x - b.x).abs() < 1e-4);
+            assert!((a.y - b.y).abs() < 1e-4);
+            assert!((a.w - b.w).abs() < 1e-4);
+            assert!((a.h - b.h).abs() < 1e-4);
+        }
+        assert!(decode_word_boxes(&[]).is_empty());
+        assert!(decode_word_boxes(&[99, 1, 0, 0, 0]).is_empty());
     }
 }

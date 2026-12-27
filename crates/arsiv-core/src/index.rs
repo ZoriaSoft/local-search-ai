@@ -30,7 +30,7 @@ use crate::model::{ExtractedDocument, FileKind};
 
 /// How long `SearchIndex::writer` waits out a transiently held writer lock.
 const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-use crate::query::{ExtraTerm, FieldFilter, FieldName, QueryConstraints};
+use crate::query::{BooleanExpr, ExtraTerm, FieldFilter, FieldName, QueryConstraints};
 use crate::turkish::{ascii_fold, token_spans, tokenize, turkish_lower};
 
 /// Bump whenever the schema or tokenization changes. An index written by
@@ -41,7 +41,9 @@ use crate::turkish::{ascii_fold, token_spans, tokenize, turkish_lower};
 /// 3: combining marks stay with their base before NFC normalization.
 /// 4: field search (`name`, `folder`, `author`, `title`, `sender`,
 ///    `recipient`) and the dates written on each page (`dates`).
-pub const SCHEMA_VERSION: u32 = 4;
+/// 5: `page` becomes a fast field so `search_counted` resolves path + page
+///    from mmap'd columnar data instead of reading stored documents from disk.
+pub const SCHEMA_VERSION: u32 = 5;
 const VERSION_FILE: &str = "arsiv-schema-version";
 const PATH_FIELD: &str = "path";
 
@@ -197,19 +199,31 @@ impl Default for SearchOptions {
 /// Hand-written office synonym groups (Turkish-lowercased), parsed once.
 fn synonym_groups() -> &'static [Vec<String>] {
     static GROUPS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
-    GROUPS.get_or_init(|| {
-        include_str!("synonyms.txt")
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| line.split(',').map(|w| turkish_lower(w.trim())).filter(|w| !w.is_empty()).collect())
-            .filter(|group: &Vec<String>| group.len() > 1)
-            .collect()
-    })
+    GROUPS.get_or_init(|| parse_synonym_lines(include_str!("synonyms.txt")))
 }
 
-/// The other members of every synonym group containing `term`. Inflected
-/// queries (`faturası`, `faturaları`) are reduced with the single-suffix
+/// User-editable corporate synonym groups (Settings + shared `.zoria-index/sozluk.txt`).
+fn custom_synonym_store() -> &'static RwLock<Vec<Vec<String>>> {
+    static CUSTOM: OnceLock<RwLock<Vec<Vec<String>>>> = OnceLock::new();
+    CUSTOM.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+pub fn parse_synonym_lines(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.split(',').map(|w| turkish_lower(w.trim())).filter(|w| !w.is_empty()).collect())
+        .filter(|group: &Vec<String>| group.len() > 1)
+        .collect()
+}
+
+/// Replaces the active custom corporate synonym groups (takes effect immediately).
+pub fn set_custom_synonyms(text: &str) {
+    *custom_synonym_store().write() = parse_synonym_lines(text);
+}
+
+/// The other members of every synonym group (built-in + custom) containing `term`.
+/// Inflected queries (`faturası`, `faturaları`) are reduced with the single-suffix
 /// stripper; Snowball stems are too irregular for lookup (`fatura`→`fatur`
 /// but `faturaları`→`fatura`).
 pub fn synonyms_of(term: &str) -> Vec<String> {
@@ -217,7 +231,8 @@ pub fn synonyms_of(term: &str) -> Vec<String> {
     let mut forms = stem_variants(&folded);
     forms.push(folded);
     let mut out = Vec::new();
-    for group in synonym_groups() {
+    let custom = custom_synonym_store().read();
+    for group in synonym_groups().iter().chain(custom.iter()) {
         let hit = group.iter().any(|w| forms.contains(&folded_term(w)));
         if hit {
             for word in group {
@@ -228,6 +243,30 @@ pub fn synonyms_of(term: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Compiles a user `/regex/` pattern with strict memory/DFA bounds so a
+/// pathological pattern can never stall search.
+pub fn compile_safe_regex(pattern: &str) -> Option<regex::Regex> {
+    if pattern.is_empty() || pattern.len() > 128 {
+        return None;
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .ok()
+}
+
+/// True when a regex pattern only matches single alphanumeric tokens (no
+/// whitespace, hyphen, slash, or dot separators) so Tantivy's `RegexQuery`
+/// can evaluate it directly on the inverted index.
+pub fn regex_is_single_token(pattern: &str) -> bool {
+    !pattern.contains([' ', '\t', '-', '/', '.', ',', ':'])
+        && !pattern.contains("\\s")
+        && !pattern.contains("\\W")
+        && !pattern.contains("\\D")
 }
 
 /// Quote-aware segments of a query: `(unquoted, quoted)`, with straight and
@@ -561,7 +600,7 @@ impl SearchIndex {
         let mut builder = Schema::builder();
         let fields = Fields {
             path: builder.add_text_field(PATH_FIELD, STRING | STORED | FAST),
-            page: builder.add_u64_field("page", STORED),
+            page: builder.add_u64_field("page", STORED | FAST),
             kind: builder.add_text_field("kind", STRING | STORED),
             modified: builder.add_i64_field(
                 "modified",
@@ -925,9 +964,26 @@ impl SearchIndex {
     /// positive constraint allows (`None` when there is none) and the files
     /// an excluded part rules out. A file is one or more page documents, so
     /// "must not contain" holds for the whole file, as in dtSearch.
+    ///
+    /// Multi-token regexes (e.g. `/E-\d+-\d+/`, `/TR\d{2}\s?\d{4}/`) are
+    /// evaluated via `regex_eval` (supplied by the engine over catalog text).
     pub fn constraint_paths(&self, constraints: &QueryConstraints) -> Result<(Option<HashSet<String>>, HashSet<String>)> {
+        self.constraint_paths_with(constraints, &|_| Ok(HashSet::new()))
+    }
+
+    pub fn constraint_paths_with(
+        &self,
+        constraints: &QueryConstraints,
+        regex_eval: &dyn Fn(&str) -> Result<HashSet<String>>,
+    ) -> Result<(Option<HashSet<String>>, HashSet<String>)> {
         let searcher = self.reader.searcher();
         let mut allowed: Option<HashSet<String>> = None;
+        let mut ruled_out = HashSet::new();
+        if let Some(expr) = &constraints.expr {
+            let (expr_allowed, expr_excluded) = self.eval_boolean_expr(&searcher, expr, regex_eval)?;
+            allowed = expr_allowed;
+            ruled_out.extend(expr_excluded);
+        }
         let mut positive: Vec<Option<Box<dyn Query>>> = Vec::new();
         positive.extend(constraints.required.iter().map(|part| self.part_query(part)));
         positive.extend(constraints.wildcards.iter().map(|pattern| self.wildcard_query(pattern)));
@@ -955,6 +1011,16 @@ impl SearchIndex {
                 None => found,
             });
         }
+        // Only evaluate top-level `regexes` when not already evaluated inside `expr`.
+        if constraints.expr.is_none() {
+            for pattern in &constraints.regexes {
+                let found = self.eval_regex(&searcher, pattern, regex_eval)?;
+                allowed = Some(match allowed.take() {
+                    Some(current) => current.intersection(&found).cloned().collect(),
+                    None => found,
+                });
+            }
+        }
         for filter in &constraints.fields {
             let found = match self.field_query(filter) {
                 Some(query) => searcher.search(&query, &DistinctPaths)?,
@@ -965,7 +1031,6 @@ impl SearchIndex {
                 None => found,
             });
         }
-        let mut ruled_out = HashSet::new();
         for part in &constraints.excluded {
             if let Some(query) = self.part_query(part) {
                 ruled_out.extend(searcher.search(&query, &DistinctPaths)?);
@@ -977,6 +1042,105 @@ impl SearchIndex {
             }
         }
         Ok((allowed, ruled_out))
+    }
+
+    fn eval_regex(
+        &self,
+        searcher: &tantivy::Searcher,
+        pattern: &str,
+        regex_eval: &dyn Fn(&str) -> Result<HashSet<String>>,
+    ) -> Result<HashSet<String>> {
+        if compile_safe_regex(pattern).is_none() {
+            return Ok(HashSet::new());
+        }
+        if regex_is_single_token(pattern) {
+            let folded = folded_term(&turkish_lower(pattern));
+            if let Ok(query) = RegexQuery::from_pattern(&folded, self.fields.folded) {
+                return Ok(searcher.search(&query, &DistinctPaths)?);
+            }
+        }
+        regex_eval(pattern)
+    }
+
+    /// Evaluates a parenthesized `BooleanExpr` at document level, returning
+    /// `(allowed_paths, excluded_paths)`.
+    fn eval_boolean_expr(
+        &self,
+        searcher: &tantivy::Searcher,
+        expr: &BooleanExpr,
+        regex_eval: &dyn Fn(&str) -> Result<HashSet<String>>,
+    ) -> Result<(Option<HashSet<String>>, HashSet<String>)> {
+        match expr {
+            BooleanExpr::Term(w) | BooleanExpr::Phrase(w) => {
+                let set = match self.part_query(w) {
+                    Some(q) => searcher.search(&q, &DistinctPaths)?,
+                    None => HashSet::new(),
+                };
+                Ok((Some(set), HashSet::new()))
+            }
+            BooleanExpr::Wildcard(pat) => {
+                let set = match self.wildcard_query(pat) {
+                    Some(q) => searcher.search(&q, &DistinctPaths)?,
+                    None => HashSet::new(),
+                };
+                Ok((Some(set), HashSet::new()))
+            }
+            BooleanExpr::Near(left, right, distance) => {
+                let (a, b) = (Self::part_terms(left), Self::part_terms(right));
+                if a.is_empty() || b.is_empty() {
+                    return Ok((Some(HashSet::new()), HashSet::new()));
+                }
+                let slop = distance.saturating_sub(1) + (a.len() + b.len()).saturating_sub(2) as u32;
+                let phrase = |first: &[String], second: &[String]| -> Box<dyn Query> {
+                    let terms = first.iter().chain(second).map(|t| Term::from_field_text(self.fields.folded, t)).collect();
+                    let mut query = PhraseQuery::new(terms);
+                    query.set_slop(slop);
+                    Box::new(query)
+                };
+                let q = BooleanQuery::new(vec![(Occur::Should, phrase(&a, &b)), (Occur::Should, phrase(&b, &a))]);
+                Ok((Some(searcher.search(&q, &DistinctPaths)?), HashSet::new()))
+            }
+            BooleanExpr::Regex(pattern) => Ok((Some(self.eval_regex(searcher, pattern, regex_eval)?), HashSet::new())),
+            BooleanExpr::Field(filter) => {
+                let set = match self.field_query(filter) {
+                    Some(q) => searcher.search(&q, &DistinctPaths)?,
+                    None => HashSet::new(),
+                };
+                Ok((Some(set), HashSet::new()))
+            }
+            BooleanExpr::Not(inner) => {
+                let (inner_allowed, _) = self.eval_boolean_expr(searcher, inner, regex_eval)?;
+                Ok((None, inner_allowed.unwrap_or_default()))
+            }
+            BooleanExpr::And(children) => {
+                let mut allowed: Option<HashSet<String>> = None;
+                let mut excluded = HashSet::new();
+                for child in children {
+                    let (a, e) = self.eval_boolean_expr(searcher, child, regex_eval)?;
+                    excluded.extend(e);
+                    if let Some(set) = a {
+                        allowed = Some(match allowed.take() {
+                            Some(cur) => cur.intersection(&set).cloned().collect(),
+                            None => set,
+                        });
+                    }
+                }
+                if let Some(set) = allowed.as_mut() {
+                    set.retain(|p| !excluded.contains(p));
+                }
+                Ok((allowed, excluded))
+            }
+            BooleanExpr::Or(children) => {
+                let mut union = HashSet::new();
+                for child in children {
+                    let (a, _) = self.eval_boolean_expr(searcher, child, regex_eval)?;
+                    if let Some(set) = a {
+                        union.extend(set);
+                    }
+                }
+                Ok((Some(union), HashSet::new()))
+            }
+        }
     }
 
     /// One `ad:` / `tür:` / `tarih:` … filter as a page query. A text field
@@ -1078,14 +1242,45 @@ impl SearchIndex {
             let exhausted = top.len() < window || window == pages;
             let cutoff = top.last().map(|(score, _)| *score);
             let mut best: HashMap<String, PageHit> = HashMap::new();
+            // Resolve `path` and `page` from columnar fast fields (O(1) mmap
+            // lookup) instead of reading stored documents from disk per hit.
+            let segments = searcher.segment_readers();
+            let seg_paths: Vec<Option<StrColumn>> =
+                segments.iter().map(|s| s.fast_fields().str(PATH_FIELD).ok().flatten()).collect();
+            let seg_pages: Vec<Option<tantivy::columnar::Column<u64>>> =
+                segments.iter().map(|s| s.fast_fields().u64("page").ok()).collect();
+            let mut ord_cache: Vec<HashMap<u64, String>> = vec![HashMap::new(); segments.len()];
             for (score, address) in top {
-                let stored: TantivyDocument = searcher.doc(address)?;
-                let path = stored
-                    .get_first(self.fields.path)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let page = stored.get_first(self.fields.page).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let seg = address.segment_ord as usize;
+                let fast = match (seg_paths.get(seg).and_then(|c| c.as_ref()), seg_pages.get(seg).and_then(|c| c.as_ref())) {
+                    (Some(path_col), Some(page_col)) => {
+                        let page = page_col.first(address.doc_id).unwrap_or(0) as usize;
+                        path_col.term_ords(address.doc_id).next().and_then(|ord| {
+                            if let Some(cached) = ord_cache[seg].get(&ord) {
+                                return Some((cached.clone(), page));
+                            }
+                            let mut buf = String::new();
+                            path_col.ord_to_str(ord, &mut buf).ok().filter(|&ok| ok).map(|_| {
+                                ord_cache[seg].insert(ord, buf.clone());
+                                (buf, page)
+                            })
+                        })
+                    }
+                    _ => None,
+                };
+                let (path, page) = match fast {
+                    Some(pair) => pair,
+                    None => {
+                        let stored: TantivyDocument = searcher.doc(address)?;
+                        let path = stored
+                            .get_first(self.fields.path)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let page = stored.get_first(self.fields.page).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        (path, page)
+                    }
+                };
                 match best.get_mut(&path) {
                     Some(hit) if score > hit.score || (score == hit.score && page < hit.page) => {
                         hit.page = page;
@@ -1135,10 +1330,17 @@ pub struct Matcher {
     /// built on first use: anchors of ≥3 bytes, then the shorter ones.
     /// Both `None`: the query has no usable anchor.
     locator: OnceLock<[Option<aho_corasick::AhoCorasick>; 2]>,
+    /// Compiled `/regex/` patterns from the query for snippet & page highlighting.
+    regexes: Vec<regex::Regex>,
 }
 
 impl Matcher {
     pub fn new(terms: &[String], options: &SearchOptions) -> Self {
+        Self::with_regexes(terms, options, &[])
+    }
+
+    pub fn with_regexes(terms: &[String], options: &SearchOptions, patterns: &[String]) -> Self {
+        let compiled_regexes: Vec<regex::Regex> = patterns.iter().filter_map(|p| compile_safe_regex(p)).collect();
         let folded: Vec<String> = terms.iter().map(|t| folded_term(t)).collect();
         let mut exact = Vec::new();
         let mut prefixes = Vec::new();
@@ -1179,7 +1381,7 @@ impl Matcher {
         } else {
             Vec::new()
         };
-        Self { terms: terms.to_vec(), folded, exact, prefixes, snowball, fuzzy, snowball_heads, locator: OnceLock::new() }
+        Self { terms: terms.to_vec(), folded, exact, prefixes, snowball, fuzzy, snowball_heads, locator: OnceLock::new(), regexes: compiled_regexes }
     }
 
     /// Raw anchors guaranteed to occur in every candidate (ASCII case aside).
@@ -1273,21 +1475,38 @@ impl Matcher {
     /// `SNIPPET_SCAN_BYTES` plus anchor-located ones after it, at most
     /// `MAX_PAGE_HIGHLIGHTS`, with a lazy fallback when raw anchors are unsafe.
     pub fn page_ranges(&self, text: &str) -> Vec<(usize, usize)> {
-        if text.len() <= SNIPPET_SCAN_BYTES {
-            return self.ranges(text);
-        }
-        let (prefix, resume) = self.prefix_ranges(text);
-        let mut ranges: Vec<(usize, usize)> = prefix.take(MAX_PAGE_HIGHLIGHTS).collect();
-        let mut seen: HashSet<(usize, usize)> = HashSet::new();
-        for range in self.ranges_from(text, resume) {
-            if ranges.len() >= MAX_PAGE_HIGHLIGHTS {
-                break;
+        let mut ranges = if text.len() <= SNIPPET_SCAN_BYTES {
+            self.ranges(text)
+        } else {
+            let (prefix, resume) = self.prefix_ranges(text);
+            let mut ranges: Vec<(usize, usize)> = prefix.take(MAX_PAGE_HIGHLIGHTS).collect();
+            let mut seen: HashSet<(usize, usize)> = HashSet::new();
+            for range in self.ranges_from(text, resume) {
+                if ranges.len() >= MAX_PAGE_HIGHLIGHTS {
+                    break;
+                }
+                if seen.insert(range) {
+                    ranges.push(range);
+                }
             }
-            if seen.insert(range) {
-                ranges.push(range);
+            ranges
+        };
+        if !self.regexes.is_empty() {
+            let scan_limit = text.len().min(SNIPPET_SCAN_BYTES);
+            let slice = &text[..floor_char(text, scan_limit)];
+            for re in &self.regexes {
+                for m in re.find_iter(slice).take(MAX_PAGE_HIGHLIGHTS) {
+                    if m.start() < m.end() {
+                        ranges.push((m.start(), m.end()));
+                    }
+                }
             }
+            ranges.sort_unstable();
+            ranges.dedup();
+            ranges.truncate(MAX_PAGE_HIGHLIGHTS);
+        } else if text.len() > SNIPPET_SCAN_BYTES {
+            ranges.sort_unstable();
         }
-        ranges.sort_unstable();
         ranges
     }
 

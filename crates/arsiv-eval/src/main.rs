@@ -217,6 +217,9 @@ fn open(options: &Options, data_dir: &str) -> Result<Arc<Engine>> {
     )?;
     engine.set_hybrid_options(options.hybrid);
     engine.set_search_options(options.search);
+    if let Some(dir) = options.named.get("reranker") {
+        engine.set_reranker(Some(dir), true)?;
+    }
     // A schema bump rebuilds the index from the catalog in the background;
     // measurements must see the whole index.
     engine.wait_ready();
@@ -822,7 +825,7 @@ fn ms_since(started: Instant) -> f64 {
 }
 
 fn request(query: &str, limit: usize) -> SearchRequest {
-    SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, sort: Default::default(), limit, offset: 0 }
+    SearchRequest { query: query.into(), kinds: vec![], modified_after: None, modified_before: None, min_size: None, max_size: None, folder_id: None, sort: Default::default(), limit, offset: 0 }
 }
 
 #[derive(Deserialize)]

@@ -2,9 +2,9 @@ import { useRef, useState } from "react";
 
 import type { Backend } from "../api/client";
 import { toApiError } from "../api/client";
-import type { FileKind, FolderInfo, FolderSchedule, IndexProgress } from "../api/types";
+import type { DuplicateGroup, FileKind, FolderInfo, FolderSchedule, FolderSyncMode, IndexProgress } from "../api/types";
 import { t } from "../i18n";
-import { formatCount, formatDateTime } from "../lib/format";
+import { formatCount, formatDateTime, formatSize } from "../lib/format";
 import { holdRatio, progressRatio, type ShownRatio } from "../lib/progress";
 import { AlertIcon, CheckIcon, FolderIcon, FolderPlusIcon, RefreshIcon, WarnIcon } from "./Icons";
 import { KindPicker, kindSummary } from "./KindPicker";
@@ -33,6 +33,12 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
   const [editing, setEditing] = useState<{ id: number; kinds: FileKind[] } | null>(null);
   // Folder whose update timing is being edited.
   const [scheduling, setScheduling] = useState<number | null>(null);
+  // Folder whose intranet sharing role is being edited.
+  const [syncEditing, setSyncEditing] = useState<{ id: number; mode: FolderSyncMode; checkAcl: boolean } | null>(null);
+  const [syncBusy, setSyncBusy] = useState<number | null>(null);
+  const [syncNotice, setSyncNotice] = useState<{ id: number; text: string } | null>(null);
+  const [duplicates, setDuplicates] = useState<DuplicateGroup[] | null>(null);
+  const [dupLoading, setDupLoading] = useState(false);
   const busy = progress.phase !== "idle";
   // Bar fill: both stages, never moving back within a run.
   const shown = useRef<ShownRatio | null>(null);
@@ -109,6 +115,39 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
     }
   };
 
+  const saveSync = async (folder: FolderInfo, mode: FolderSyncMode, checkAcl: boolean) => {
+    setSyncNotice(null);
+    try {
+      await backend.setFolderSync(folder.id, mode, checkAcl);
+      setSyncEditing(null);
+      onFoldersChanged();
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const runSyncAction = async (folder: FolderInfo) => {
+    setSyncNotice(null);
+    setSyncBusy(folder.id);
+    try {
+      const report =
+        folder.syncMode === "publisher"
+          ? await backend.publishFolderSync(folder.id)
+          : await backend.syncFolder(folder.id);
+      const text = report.upToDate
+        ? t.sync.upToDate(report.revision)
+        : report.mode === "publisher"
+          ? t.sync.published(report.revision, report.upserted, report.deleted)
+          : t.sync.synced(report.revision, report.upserted, report.deleted);
+      setSyncNotice({ id: folder.id, text });
+      onFoldersChanged();
+    } catch (error) {
+      fail(error);
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
   // Two stages, told apart: text read (keyword search works) and the
   // semantic index (embedding), which can trail far behind.
   const listing = progress.phase === "scanning" && (progress.found ?? 0) > 0;
@@ -129,6 +168,26 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
           <p>{t.folders.lead}</p>
         </div>
         <div className="page-actions">
+          {folders.length > 0 && (
+            <button
+              className="btn"
+              disabled={dupLoading}
+              onClick={() => {
+                if (duplicates !== null) {
+                  setDuplicates(null);
+                  return;
+                }
+                setDupLoading(true);
+                void backend
+                  .listDuplicates()
+                  .then((groups) => setDuplicates(groups))
+                  .catch(fail)
+                  .finally(() => setDupLoading(false));
+              }}
+            >
+              {duplicates !== null ? t.folders.duplicatesHide : t.folders.duplicatesToggle}
+            </button>
+          )}
           {folders.length > 0 && (
             <button className="btn" onClick={() => reindex(null)} disabled={busy}>
               <RefreshIcon size={15} /> {t.index.reindexAll}
@@ -265,30 +324,73 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
                     </span>
                   )}
                   {folder.lowConfidenceCount > 0 && <span className="tag warn">{t.index.low(folder.lowConfidenceCount)}</span>}
+                  {folder.syncMode === "publisher" && (
+                    <span className="tag info">{t.sync.badgePublisher(folder.syncRevision ?? 0)}</span>
+                  )}
+                  {folder.syncMode === "subscriber" && (
+                    <span className="tag info">{t.sync.badgeSubscriber(folder.syncRevision ?? 0)}</span>
+                  )}
                   {!busy && pending > 0 && <span className="tag">{t.index.pendingEmbed(pending)}</span>}
                 </div>
                 <div className="muted">{folder.lastScan ? formatDateTime(folder.lastScan) : t.index.neverScanned}</div>
                 <div className="row-actions">
-                  <button className="btn small" onClick={() => reindex(folder.id)} disabled={busy}>
-                    {t.index.reindex}
-                  </button>
+                  {folder.syncMode === "subscriber" ? (
+                    <button
+                      className="btn small primary"
+                      onClick={() => void runSyncAction(folder)}
+                      disabled={busy || syncBusy !== null}
+                    >
+                      {syncBusy === folder.id ? t.sync.working : t.sync.syncNow}
+                    </button>
+                  ) : (
+                    <button className="btn small" onClick={() => reindex(folder.id)} disabled={busy}>
+                      {t.index.reindex}
+                    </button>
+                  )}
+                  {folder.syncMode === "publisher" && (
+                    <button
+                      className="btn small"
+                      onClick={() => void runSyncAction(folder)}
+                      disabled={busy || syncBusy !== null || folder.indexedCount === 0}
+                    >
+                      {syncBusy === folder.id ? t.sync.working : t.sync.publishNow}
+                    </button>
+                  )}
                   <button
                     className="btn small"
                     onClick={() => {
                       setScheduling(null);
+                      setSyncEditing(null);
                       setEditing(editing?.id === folder.id ? null : { id: folder.id, kinds: folder.kinds });
                     }}
                   >
                     {t.kinds.edit}
                   </button>
+                  {folder.syncMode !== "subscriber" && (
+                    <button
+                      className="btn small"
+                      onClick={() => {
+                        setEditing(null);
+                        setSyncEditing(null);
+                        setScheduling(scheduling === folder.id ? null : folder.id);
+                      }}
+                    >
+                      {t.schedule.edit}
+                    </button>
+                  )}
                   <button
                     className="btn small"
                     onClick={() => {
                       setEditing(null);
-                      setScheduling(scheduling === folder.id ? null : folder.id);
+                      setScheduling(null);
+                      setSyncEditing(
+                        syncEditing?.id === folder.id
+                          ? null
+                          : { id: folder.id, mode: folder.syncMode ?? "local", checkAcl: Boolean(folder.syncCheckAcl) },
+                      );
                     }}
                   >
-                    {t.schedule.edit}
+                    {t.sync.edit}
                   </button>
                   <button
                     className="btn small"
@@ -303,6 +405,67 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
                   </button>
                 </div>
               </div>
+              {syncNotice?.id === folder.id && (
+                <div className="notice ok" role="status">
+                  <CheckIcon size={14} />
+                  <span>{syncNotice.text}</span>
+                </div>
+              )}
+              {syncEditing?.id === folder.id && (
+                <form
+                  className="kind-editor"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void saveSync(folder, syncEditing.mode, syncEditing.checkAcl);
+                  }}
+                >
+                  <p className="settings-help" style={{ paddingTop: 0 }}>{t.sync.title}</p>
+                  <div className="option-list">
+                    {(["local", "publisher", "subscriber"] as const).map((mode) => (
+                      <label key={mode} className="option">
+                        <input
+                          type="radio"
+                          name={`sync-mode-${folder.id}`}
+                          value={mode}
+                          checked={syncEditing.mode === mode}
+                          onChange={() => setSyncEditing({ ...syncEditing, mode })}
+                        />
+                        <span className="option-text">
+                          <span className="option-title">{t.sync.modes[mode].title}</span>
+                          <span className="option-help">{t.sync.modes[mode].help}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  {syncEditing.mode === "publisher" && (
+                    <div className="notice" style={{ marginTop: 8 }}>
+                      <WarnIcon size={14} />
+                      <span>{t.sync.aclWarning}</span>
+                    </div>
+                  )}
+                  {syncEditing.mode === "subscriber" && (
+                    <div style={{ marginTop: 8 }}>
+                      <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={syncEditing.checkAcl}
+                          onChange={(e) => setSyncEditing({ ...syncEditing, checkAcl: e.target.checked })}
+                        />
+                        <span>{t.sync.aclCheck}</span>
+                      </label>
+                      <p className="pack-note" style={{ marginTop: 4 }}>{t.sync.noManifestHelp}</p>
+                    </div>
+                  )}
+                  <div className="form-actions" style={{ marginTop: 10 }}>
+                    <button type="button" className="btn small" onClick={() => setSyncEditing(null)}>
+                      {t.kinds.cancel}
+                    </button>
+                    <button type="submit" className="btn small primary">
+                      {t.kinds.save}
+                    </button>
+                  </div>
+                </form>
+              )}
               {shared?.id === folder.id && (
                 <div className="notice ok" role="status">
                   <CheckIcon size={14} />
@@ -354,6 +517,54 @@ export function FoldersView({ backend, folders, adding, importing, progress, sem
             />
           ))}
       </section>
+
+      {duplicates !== null && (
+        <section className="panel settings-section" aria-label={t.folders.duplicatesTitle}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h2 style={{ margin: 0, fontSize: 15 }}>{t.folders.duplicatesTitle}</h2>
+            <button className="btn small" onClick={() => setDuplicates(null)}>
+              {t.folders.duplicatesHide}
+            </button>
+          </div>
+          {duplicates.length === 0 ? (
+            <p className="muted" style={{ marginTop: 8 }}>{t.folders.duplicatesNone}</p>
+          ) : (
+            <>
+              <p className="settings-help" style={{ paddingTop: 6 }}>
+                {t.folders.duplicatesSummary(
+                  duplicates.length,
+                  formatSize(duplicates.reduce((sum, g) => sum + g.wastedBytes, 0)),
+                )}
+              </p>
+              <div className="dup-list">
+                {duplicates.slice(0, 50).map((group) => (
+                  <div key={group.contentHash} className="dup-group">
+                    <div className="dup-head">
+                      <strong>{t.folders.duplicatesCopies(group.paths.length)}</strong>
+                      <span className="muted">
+                        {formatSize(group.size)} · +{formatSize(group.wastedBytes)}
+                      </span>
+                    </div>
+                    <ul className="dup-paths">
+                      {group.paths.map((p) => (
+                        <li key={p}>
+                          <code title={p}><bdi>{p}</bdi></code>
+                          <button
+                            className="btn small"
+                            onClick={() => void backend.revealPath(p).catch(fail)}
+                          >
+                            {t.folders.duplicatesReveal}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </section>
+      )}
     </div>
   );
 }
